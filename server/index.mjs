@@ -9,6 +9,15 @@ import { listApprovedGrns, updateApprovedGrn, deleteApprovedGrn, isDeveloperRole
 import { listDoctors, createDoctor, updateDoctor, deleteDoctor } from "./doctorHandler.mjs";
 import { listUsers, createUser, updateUser, deleteUser, validateUserPayload, sanitizeUserOutput } from "./userHandler.mjs";
 import { createBranch, updateBranch, deleteBranch, isBranchCreatorRole } from "./branchHandler.mjs";
+import {
+  WHATSAPP_SUPPORT_NUMBER,
+  WHATSAPP_SUPPORT_DIGITS,
+  SUPPORT_KNOWLEDGE_BASE,
+  queryKnowledgeBase,
+  getDesktopReleases,
+  buildDesktopLauncherFile,
+  computeGstFilingSummary,
+} from "./supportHandler.mjs";
 import { db, COLLECTIONS, firebaseConfig } from "./firebase.mjs";
 import { collection, doc, getDoc, getDocs, setDoc, deleteDoc, writeBatch } from "firebase/firestore";
 import {
@@ -1917,6 +1926,112 @@ const server = http.createServer(async (req, res) => {
     } catch (err) {
       return sendJson(res, 500, { success: false, error: err.message });
     }
+  }
+
+  // ── SUPPORT, KNOWLEDGE BASE, DESKTOP PORTAL & GST FILING ENDPOINTS ──
+  if (req.method === "GET" && url.pathname === "/api/support/kb") {
+    return sendJson(res, 200, {
+      success: true,
+      whatsapp: {
+        number: WHATSAPP_SUPPORT_NUMBER,
+        digits: WHATSAPP_SUPPORT_DIGITS,
+        url: `https://wa.me/${WHATSAPP_SUPPORT_DIGITS}`,
+      },
+      articles: SUPPORT_KNOWLEDGE_BASE,
+    }, req);
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/support/chat") {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      try {
+        const payload = body ? JSON.parse(body) : {};
+        const message = sanitizeInput(String(payload.message || ""));
+        const result = queryKnowledgeBase(message);
+        return sendJson(res, 200, {
+          success: true,
+          whatsappNumber: WHATSAPP_SUPPORT_NUMBER,
+          whatsappUrl: `https://wa.me/${WHATSAPP_SUPPORT_DIGITS}`,
+          ...result,
+        }, req);
+      } catch (err) {
+        return sendError(res, 400, err, req);
+      }
+    });
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/support/desktop-releases") {
+    const reqProto = req.headers["x-forwarded-proto"] || "http";
+    const reqHost = req.headers.host || `localhost:${PORT}`;
+    const origin = url.searchParams.get("origin") || `${reqProto}://${reqHost}`;
+    return sendJson(res, 200, { success: true, ...getDesktopReleases(origin) }, req);
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/support/desktop-launcher") {
+    const platform = url.searchParams.get("platform") || "windows";
+    const reqProto = req.headers["x-forwarded-proto"] || "http";
+    const reqHost = req.headers.host || `localhost:${PORT}`;
+    const origin = url.searchParams.get("origin") || `${reqProto}://${reqHost}`;
+    const file = buildDesktopLauncherFile(platform, origin);
+    setCorsHeaders(res, traceId, req);
+    res.writeHead(200, {
+      "Content-Type": file.contentType,
+      "Content-Disposition": `attachment; filename="${file.filename}"`,
+      "Cache-Control": "no-store",
+    });
+    res.end(file.content);
+    return;
+  }
+
+  if ((req.method === "GET" || req.method === "POST") && url.pathname === "/api/gst/summary") {
+    if (req.method === "GET") {
+      try {
+        const [invSnap, grnSnap] = await Promise.all([
+          getDocs(collection(db, COLLECTIONS.invoices)),
+          getDocs(collection(db, COLLECTIONS.grns)),
+        ]);
+        const invoices = invSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        const grns = grnSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        const from = url.searchParams.get("from") || "";
+        const to = url.searchParams.get("to") || "";
+        const branchId = url.searchParams.get("branchId") || "";
+        const summary = computeGstFilingSummary({ invoices, grns, from, to, branchId });
+        return sendJson(res, 200, { success: true, ...summary }, req);
+      } catch (err) {
+        return sendError(res, 500, err, req);
+      }
+    }
+
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", async () => {
+      try {
+        const payload = body ? JSON.parse(body) : {};
+        let invoices = Array.isArray(payload.invoices) ? payload.invoices : null;
+        let grns = Array.isArray(payload.grns) ? payload.grns : null;
+        if (!invoices || !grns) {
+          const [invSnap, grnSnap] = await Promise.all([
+            getDocs(collection(db, COLLECTIONS.invoices)),
+            getDocs(collection(db, COLLECTIONS.grns)),
+          ]);
+          if (!invoices) invoices = invSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+          if (!grns) grns = grnSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        }
+        const summary = computeGstFilingSummary({
+          invoices,
+          grns,
+          from: payload.from || "",
+          to: payload.to || "",
+          branchId: payload.branchId || "",
+        });
+        return sendJson(res, 200, { success: true, ...summary }, req);
+      } catch (err) {
+        return sendError(res, 400, err, req);
+      }
+    });
+    return;
   }
 
   // Not found

@@ -806,6 +806,111 @@ function grnIntelligentParserPlugin(): Plugin {
           return;
         }
 
+        // Support, Knowledge Base, Desktop Portal & GST Filing Endpoints (Vite Dev Middleware)
+        if (url.pathname === "/api/support/kb" && req.method === "GET") {
+          const { WHATSAPP_SUPPORT_NUMBER, WHATSAPP_SUPPORT_DIGITS, SUPPORT_KNOWLEDGE_BASE } = await import("./server/supportHandler.mjs");
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({
+            success: true,
+            whatsapp: {
+              number: WHATSAPP_SUPPORT_NUMBER,
+              digits: WHATSAPP_SUPPORT_DIGITS,
+              url: `https://wa.me/${WHATSAPP_SUPPORT_DIGITS}`,
+            },
+            articles: SUPPORT_KNOWLEDGE_BASE,
+          }));
+          return;
+        }
+
+        if (url.pathname === "/api/support/chat" && req.method === "POST") {
+          let body = "";
+          req.on("data", (chunk) => { body += chunk; });
+          req.on("end", async () => {
+            try {
+              const { queryKnowledgeBase, WHATSAPP_SUPPORT_NUMBER, WHATSAPP_SUPPORT_DIGITS } = await import("./server/supportHandler.mjs");
+              const payload = body ? JSON.parse(body) : {};
+              const result = queryKnowledgeBase(String(payload.message || ""));
+              res.setHeader("Content-Type", "application/json");
+              res.end(JSON.stringify({
+                success: true,
+                whatsappNumber: WHATSAPP_SUPPORT_NUMBER,
+                whatsappUrl: `https://wa.me/${WHATSAPP_SUPPORT_DIGITS}`,
+                ...result,
+              }));
+            } catch (err) {
+              res.statusCode = 400;
+              res.setHeader("Content-Type", "application/json");
+              res.end(JSON.stringify({ success: false, error: err instanceof Error ? err.message : "Chat request failed" }));
+            }
+          });
+          return;
+        }
+
+        if (url.pathname === "/api/support/desktop-releases" && req.method === "GET") {
+          const { getDesktopReleases } = await import("./server/supportHandler.mjs");
+          const origin = url.searchParams.get("origin") || `http://${req.headers.host || "localhost:5173"}`;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ success: true, ...getDesktopReleases(origin) }));
+          return;
+        }
+
+        if (url.pathname === "/api/support/desktop-launcher" && req.method === "GET") {
+          const { buildDesktopLauncherFile } = await import("./server/supportHandler.mjs");
+          const platform = url.searchParams.get("platform") || "windows";
+          const origin = url.searchParams.get("origin") || `http://${req.headers.host || "localhost:5173"}`;
+          const file = buildDesktopLauncherFile(platform, origin);
+          res.setHeader("Content-Type", file.contentType);
+          res.setHeader("Content-Disposition", `attachment; filename="${file.filename}"`);
+          res.setHeader("Cache-Control", "no-store");
+          res.end(file.content);
+          return;
+        }
+
+        if (url.pathname === "/api/gst/summary" && (req.method === "GET" || req.method === "POST")) {
+          const readBody = () => new Promise<string>((resolve) => {
+            if (req.method === "GET") return resolve("");
+            let b = "";
+            req.on("data", (chunk) => { b += chunk; });
+            req.on("end", () => resolve(b));
+          });
+          try {
+            const rawBody = await readBody();
+            const payload = rawBody ? JSON.parse(rawBody) : {};
+            const { computeGstFilingSummary } = await import("./server/supportHandler.mjs");
+            let invoices = Array.isArray(payload.invoices) ? payload.invoices : null;
+            let grns = Array.isArray(payload.grns) ? payload.grns : null;
+            if (!invoices || !grns) {
+              try {
+                const { db, COLLECTIONS } = await import("./server/firebase.mjs");
+                const { collection, getDocs } = await import("firebase/firestore");
+                const [invSnap, grnSnap] = await Promise.all([
+                  getDocs(collection(db, COLLECTIONS.invoices)),
+                  getDocs(collection(db, COLLECTIONS.grns)),
+                ]);
+                if (!invoices) invoices = invSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+                if (!grns) grns = grnSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+              } catch {
+                invoices = invoices || [];
+                grns = grns || [];
+              }
+            }
+            const summary = computeGstFilingSummary({
+              invoices,
+              grns,
+              from: payload.from || url.searchParams.get("from") || "",
+              to: payload.to || url.searchParams.get("to") || "",
+              branchId: payload.branchId || url.searchParams.get("branchId") || "",
+            });
+            res.setHeader("Content-Type", "application/json");
+            res.end(JSON.stringify({ success: true, ...summary }));
+          } catch (err) {
+            res.statusCode = 400;
+            res.setHeader("Content-Type", "application/json");
+            res.end(JSON.stringify({ success: false, error: err instanceof Error ? err.message : "GST computation failed" }));
+          }
+          return;
+        }
+
         next();
       });
     },

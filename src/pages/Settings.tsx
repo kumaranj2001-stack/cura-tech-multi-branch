@@ -8,6 +8,7 @@ import { isOverseer, STAFF_PLAN_OPTIONS, formatPlanCap, staffPlanLimits, DEFAULT
 import { parseBranchBackup } from "../store/store";
 import { firebaseConfig } from "../config/firebaseConfig";
 import Privacy from "./Privacy";
+import SupportUtilities from "../components/SupportUtilities";
 import { FileDown, Upload, Package, Filter, BarChart3, LayoutDashboard, QrCode, Loader2, ShieldCheck, CreditCard, AlertTriangle, Clock, Sliders, Trash2, Shield, Building2, Stethoscope, GitBranch, Store } from "lucide-react";
 
 const Toggle: React.FC<{ on: boolean; onChange: (v: boolean) => void; label: string; hint?: string; disabled?: boolean }> = ({ on, onChange, label, hint, disabled }) => (
@@ -592,7 +593,7 @@ const Settings: React.FC = () => {
       log("STORE_PROFILE_UPDATE", `Updated store profile for invoice printing: ${trimmedName}`);
       flashToast("Store profile saved successfully. Invoice printing updated.", "ok");
     } catch (err) {
-      flashToast(err instanceof Error ? err.message : "Failed to save store profile", "err");
+      flashToast(err instanceof Error ? err.message : "Failed to save store profile", "warn");
     } finally {
       setStoreProfileSaving(false);
     }
@@ -1595,6 +1596,9 @@ const Settings: React.FC = () => {
           </CardBody>
         </Card>
       )}
+
+      {/* Support & Operational Utilities — accessible across all roles, directly above About */}
+      <SupportUtilities />
 
       {/* About */}
       <Card>
