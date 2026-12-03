@@ -8,12 +8,9 @@ import { viteSingleFile } from "vite-plugin-singlefile";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-function grnIntelligentParserPlugin(): Plugin {
-  return {
-    name: "vite-plugin-grn-intelligent-parser",
-    configureServer(server) {
-      server.middlewares.use(async (req, res, next) => {
-        const url = new URL(req.url || "", "http://localhost");
+function createApiMiddleware() {
+  return async (req: any, res: any, next: any) => {
+    const url = new URL(req.url || "", "http://localhost");
 
         if ((url.pathname === "/api/health" || url.pathname === "/api/metrics") && req.method === "GET") {
           const os = await import("node:os");
@@ -911,18 +908,128 @@ function grnIntelligentParserPlugin(): Plugin {
           return;
         }
 
+        // API Gateway, Monitoring & Payment Verification Endpoints (Vite Dev Middleware)
+        if (url.pathname === "/api/gateway/services" && req.method === "GET") {
+          const { getGatewaySnapshot } = await import("./server/gatewayRegistry.mjs");
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ success: true, ...getGatewaySnapshot() }));
+          return;
+        }
+
+        if (url.pathname === "/api/monitoring/alerts" && req.method === "GET") {
+          const { observability } = await import("./server/securityMiddleware.mjs");
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ success: true, alerts: observability.alerts.slice(0, 50), summary: observability.getSummary() }));
+          return;
+        }
+
+        if (url.pathname === "/api/payments/verify" && req.method === "POST") {
+          let body = "";
+          req.on("data", (chunk) => { body += chunk; });
+          req.on("end", async () => {
+            try {
+              const payload = body ? JSON.parse(body) : {};
+              const { calculateBillingTotals } = await import("./server/billingCalculator.mjs");
+              const method = String(payload.paymentMethod || "cash").toLowerCase();
+              if (!["cash", "card", "upi"].includes(method)) {
+                res.statusCode = 400;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ success: false, error: "Unsupported payment method" }));
+                return;
+              }
+              const calc = calculateBillingTotals(payload.items || [], payload.discountType || "fixed", payload.discountValue || 0);
+              const claimedTotal = Number(payload.claimedTotal);
+              if (!Number.isFinite(calc.total) || calc.total <= 0) {
+                res.statusCode = 400;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ success: false, error: "Payment total must be greater than zero." }));
+                return;
+              }
+              if (Number.isFinite(claimedTotal) && Math.abs(claimedTotal - calc.total) > 1.0) {
+                res.statusCode = 400;
+                res.setHeader("Content-Type", "application/json");
+                res.end(JSON.stringify({ success: false, error: "Payment total verification mismatch.", expectedTotal: calc.total }));
+                return;
+              }
+              res.setHeader("Content-Type", "application/json");
+              res.end(JSON.stringify({
+                success: true,
+                verified: true,
+                transactionRef: payload.posRef || `PAY-${method.toUpperCase()}-${Date.now().toString(36).toUpperCase()}`,
+                method,
+                verifiedTotal: calc.total,
+                verifiedAt: new Date().toISOString(),
+              }));
+            } catch (err) {
+              res.statusCode = 400;
+              res.setHeader("Content-Type", "application/json");
+              res.end(JSON.stringify({ success: false, error: err instanceof Error ? err.message : "Payment verification failed" }));
+            }
+          });
+          return;
+        }
+
         next();
-      });
+  };
+}
+
+function grnIntelligentParserPlugin(): Plugin {
+  const middleware = createApiMiddleware();
+  return {
+    name: "vite-plugin-grn-intelligent-parser",
+    configureServer(server) {
+      server.middlewares.use(middleware);
+    },
+    configurePreviewServer(server) {
+      server.middlewares.use(middleware);
     },
   };
 }
 
+const useSingleFile = process.env.SINGLEFILE === "true";
+
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [react(), tailwindcss(), viteSingleFile(), grnIntelligentParserPlugin()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    ...(useSingleFile ? [viteSingleFile()] : []),
+    grnIntelligentParserPlugin(),
+  ],
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "src"),
+    },
+  },
+  build: {
+    sourcemap: false,
+    minify: "esbuild",
+    cssCodeSplit: !useSingleFile,
+    target: "es2020",
+    reportCompressedSize: true,
+    chunkSizeWarningLimit: 900,
+    rollupOptions: {
+      output: useSingleFile
+        ? { manualChunks: undefined }
+        : {
+            manualChunks(id) {
+              if (id.includes("node_modules/react") || id.includes("node_modules/react-dom") || id.includes("node_modules/scheduler")) {
+                return "react-vendor";
+              }
+              if (id.includes("node_modules/firebase") || id.includes("node_modules/@firebase")) {
+                return "firebase-vendor";
+              }
+              if (id.includes("node_modules/recharts") || id.includes("node_modules/d3-")) {
+                return "charts-vendor";
+              }
+              if (id.includes("node_modules/jspdf") || id.includes("node_modules/pdfjs-dist")) {
+                return "pdf-vendor";
+              }
+              if (id.includes("node_modules/xlsx")) {
+                return "xlsx-vendor";
+              }
+            },
+          },
     },
   },
 });

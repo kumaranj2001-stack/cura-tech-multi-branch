@@ -189,7 +189,7 @@ const Patients: React.FC = () => {
               <div>
                 <Label>Prescription</Label>
                 {view.prescriptionUrl.startsWith("data:image") ? (
-                  <img src={view.prescriptionUrl} alt="Rx" className="max-h-60 rounded border cursor-pointer hover:opacity-90 transition" onClick={() => {
+                  <img src={view.prescriptionUrl} alt="Uploaded patient prescription document" loading="lazy" decoding="async" className="max-h-60 rounded border cursor-pointer hover:opacity-90 transition" onClick={() => {
                     const w = window.open("", "_blank", "noopener,noreferrer");
                     if (w) {
                       w.document.title = "Prescription Preview";

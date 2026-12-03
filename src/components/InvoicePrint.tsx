@@ -3,6 +3,7 @@ import type { Invoice } from "../store/types";
 import { useStore } from "../store/store";
 import { Button } from "./ui";
 import { fmtCurrency, fmtDateTime, htmlToPdfBlob, flashToast } from "../utils/helpers";
+import { nativeSilentPrint } from "../utils/desktopBridge";
 import { Printer, FileDown, MessageCircle, X } from "lucide-react";
 import logoUrl from "../assets/logo.png";
 
@@ -19,7 +20,13 @@ const InvoicePrint: React.FC<{ invoice: Invoice; onClose: () => void }> = ({ inv
   const [busy, setBusy] = useState<"pdf" | "wa" | null>(null);
   const printRef = useRef<HTMLDivElement>(null);
 
-  const handlePrint = () => window.print();
+  const handlePrint = () => {
+    void nativeSilentPrint().then((res) => {
+      if (res.mode === "tauri") {
+        flashToast("Sent invoice to OS print spooler", "ok");
+      }
+    });
+  };
 
   /* The PDF is a faithful capture of this exact on-screen invoice */
   const buildPdf = () => {
@@ -168,7 +175,7 @@ const InvoicePrint: React.FC<{ invoice: Invoice; onClose: () => void }> = ({ inv
             <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3 sm:gap-4 border-b-2 border-sky-600 pb-4 mb-5">
               <div>
                 <div className="flex items-center gap-3">
-                  <img src={logoUrl} alt="CuraTech logo" className="w-12 h-12 sm:w-14 sm:h-14 object-contain" />
+                  <img src={logoUrl} alt="CuraTech Pharmacy logo" width={56} height={31} decoding="async" className="w-12 h-12 sm:w-14 sm:h-14 object-contain" />
                   <div>
                     <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-sky-700">{profile.name || "CURATECH"}</h1>
                     <div className="text-xs text-slate-600">Your trusted pharmacy partner</div>
@@ -183,11 +190,21 @@ const InvoicePrint: React.FC<{ invoice: Invoice; onClose: () => void }> = ({ inv
               </div>
               <div className="text-left sm:text-right text-xs text-slate-600">
                 <div className="font-semibold text-slate-800">TAX INVOICE</div>
-                <div>Phone: {profile.contact || "+91 98765 43210"}</div>
+                <div>
+                  Phone:{" "}
+                  <a href={`tel:${(profile.contact || "+919876543210").replace(/[^+\d]/g, "")}`} className="underline hover:text-sky-700">
+                    {profile.contact || "+91 98765 43210"}
+                  </a>
+                </div>
                 {profile.gstNumber ? (
                   <div className="mt-1 font-semibold text-slate-800">GSTIN: {profile.gstNumber}</div>
                 ) : (
-                  <div>Email: info@curatech.com</div>
+                  <div>
+                    Email:{" "}
+                    <a href="mailto:info@curatech.com" className="underline hover:text-sky-700">
+                      info@curatech.com
+                    </a>
+                  </div>
                 )}
               </div>
             </div>
@@ -267,7 +284,7 @@ const InvoicePrint: React.FC<{ invoice: Invoice; onClose: () => void }> = ({ inv
             </div>
 
             <div className="mt-8 pt-4 border-t border-slate-200 text-center text-xs text-slate-500">
-              Thank you for choosing CuraTech. Get well soon! 💊<br />
+              Thank you for choosing CuraTech. Get well soon!<br />
               <span className="text-[10px]">This is a computer-generated invoice and does not require a signature.</span>
             </div>
           </div>

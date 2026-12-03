@@ -10,7 +10,7 @@ import {
   Download,
   FileDown,
   FileJson,
-  Sparkles,
+  LifeBuoy,
   CheckCircle2,
   ChevronRight,
   Search,
@@ -21,6 +21,7 @@ import { useStore } from "../store/store";
 import type { GRN, Invoice } from "../store/types";
 import { Card, CardBody, Button, Modal, Input, Label, Badge } from "./ui";
 import { fmtCurrency, fmtDate, downloadCSV, downloadJSON, downloadPDF, flashToast } from "../utils/helpers";
+import { isNativeDesktop, getDesktopRuntimeInfo, type DesktopRuntimeInfo } from "../utils/desktopBridge";
 
 export const WHATSAPP_HELPDESK_DISPLAY = "+91 89407 12139";
 export const WHATSAPP_HELPDESK_DIGITS = "918940712139";
@@ -385,8 +386,10 @@ interface DesktopReleaseItem {
   size: string;
   filename?: string;
   downloadUrl?: string;
+  releasePageUrl?: string;
   description: string;
-  actionType: "pwa" | "download";
+  actionType: "installer" | "pwa";
+  recommended?: boolean;
 }
 
 export const SupportUtilities: React.FC = () => {
@@ -523,7 +526,10 @@ export const SupportUtilities: React.FC = () => {
   const [desktopOpen, setDesktopOpen] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [desktopReleases, setDesktopReleases] = useState<DesktopReleaseItem[]>([]);
+  const [desktopReleasePage, setDesktopReleasePage] = useState<string>("https://github.com/curatech/cura-tech-multi-branch/releases/latest");
   const [desktopLoading, setDesktopLoading] = useState(false);
+  const [nativeAppActive] = useState<boolean>(() => isNativeDesktop());
+  const [desktopInfo, setDesktopInfo] = useState<DesktopRuntimeInfo | null>(null);
 
   useEffect(() => {
     const handler = (e: Event) => {
@@ -531,8 +537,13 @@ export const SupportUtilities: React.FC = () => {
       setInstallPrompt(e as BeforeInstallPromptEvent);
     };
     window.addEventListener("beforeinstallprompt", handler);
+    if (nativeAppActive) {
+      void getDesktopRuntimeInfo().then((info) => {
+        if (info) setDesktopInfo(info);
+      });
+    }
     return () => window.removeEventListener("beforeinstallprompt", handler);
-  }, []);
+  }, [nativeAppActive]);
 
   const openDesktopPortal = async () => {
     setDesktopOpen(true);
@@ -542,6 +553,9 @@ export const SupportUtilities: React.FC = () => {
       const res = await fetch(`/api/support/desktop-releases?origin=${encodeURIComponent(origin)}`);
       if (res.ok) {
         const json = await res.json();
+        if (typeof json.releasePageUrl === "string" && json.releasePageUrl) {
+          setDesktopReleasePage(json.releasePageUrl);
+        }
         if (Array.isArray(json.releases)) {
           setDesktopReleases(json.releases);
           setDesktopLoading(false);
@@ -551,44 +565,51 @@ export const SupportUtilities: React.FC = () => {
     } catch {
       // Fallback below
     }
+    const base = "https://github.com/curatech/cura-tech-multi-branch/releases/latest/download";
+    const pageUrl = "https://github.com/curatech/cura-tech-multi-branch/releases/latest";
+    setDesktopReleasePage(pageUrl);
     setDesktopReleases([
       {
-        id: "pwa-browser",
-        platform: "Chrome / Edge / Safari (Recommended)",
-        badge: "Instant Install",
-        size: "< 5 MB (Single-File Sync)",
-        description: "Install CuraTech directly as a standalone desktop window with native taskbar icon and automatic cloud updates.",
+        id: "windows-tauri-exe",
+        platform: "Windows 10 / 11 (Native .exe Installer)",
+        badge: "Tauri 2.0 · Windows",
+        size: "~9 MB (NSIS Setup)",
+        filename: "CuraTech.Pharmacy_1.0.0_x64-setup.exe",
+        downloadUrl: `${base}/CuraTech.Pharmacy_1.0.0_x64-setup.exe`,
+        releasePageUrl: pageUrl,
+        description: "Installable Windows application with native System Tray, silent billing print spooler, single-instance lock, and automatic updates.",
+        actionType: "installer",
+        recommended: true,
+      },
+      {
+        id: "macos-tauri-dmg",
+        platform: "macOS 11+ (Universal .dmg)",
+        badge: "Tauri 2.0 · macOS",
+        size: "~12 MB (Apple Silicon + Intel)",
+        filename: "CuraTech.Pharmacy_1.0.0_universal.dmg",
+        downloadUrl: `${base}/CuraTech.Pharmacy_1.0.0_universal.dmg`,
+        releasePageUrl: pageUrl,
+        description: "Universal macOS disk image for M-series & Intel Macs with Applications Dock integration and background tray menu.",
+        actionType: "installer",
+      },
+      {
+        id: "linux-tauri-appimage",
+        platform: "Linux Desktop (.AppImage / .deb)",
+        badge: "Tauri 2.0 · Linux",
+        size: "~11 MB (x86_64 AppImage)",
+        filename: "CuraTech.Pharmacy_1.0.0_amd64.AppImage",
+        downloadUrl: `${base}/CuraTech.Pharmacy_1.0.0_amd64.AppImage`,
+        releasePageUrl: pageUrl,
+        description: "Self-contained Linux executable built via GitHub Actions for Ubuntu, Fedora, and Debian counter terminals.",
+        actionType: "installer",
+      },
+      {
+        id: "pwa-browser-fallback",
+        platform: "Browser Window Fallback (Chrome / Edge / Safari)",
+        badge: "Instant Web App",
+        size: "Zero Download",
+        description: "Fallback standalone browser window for locked-down workstations where OS installers cannot be run.",
         actionType: "pwa",
-      },
-      {
-        id: "windows-launcher",
-        platform: "Windows 10 / 11 (.url Shortcut)",
-        badge: "Windows",
-        size: "1 KB",
-        filename: "CuraTech-Pharmacy.url",
-        downloadUrl: `/api/support/desktop-launcher?platform=windows&origin=${encodeURIComponent(origin)}`,
-        description: "Lightweight Windows Desktop launcher that opens CuraTech Pharmacy ERP directly.",
-        actionType: "download",
-      },
-      {
-        id: "macos-launcher",
-        platform: "macOS (.webloc Launcher)",
-        badge: "macOS",
-        size: "1 KB",
-        filename: "CuraTech-Pharmacy.webloc",
-        downloadUrl: `/api/support/desktop-launcher?platform=macos&origin=${encodeURIComponent(origin)}`,
-        description: "Native macOS internet location launcher for Dock or Applications placement.",
-        actionType: "download",
-      },
-      {
-        id: "linux-launcher",
-        platform: "Linux Desktop (.desktop Entry)",
-        badge: "Linux",
-        size: "1 KB",
-        filename: "curatech-pharmacy.desktop",
-        downloadUrl: `/api/support/desktop-launcher?platform=linux&origin=${encodeURIComponent(origin)}`,
-        description: "Freedesktop application shortcut for Linux pharmacy workstations.",
-        actionType: "download",
       },
     ]);
     setDesktopLoading(false);
@@ -600,7 +621,7 @@ export const SupportUtilities: React.FC = () => {
         await installPrompt.prompt();
         const choice = await installPrompt.userChoice;
         if (choice.outcome === "accepted") {
-          flashToast("CuraTech Desktop App installed", "ok");
+          flashToast("CuraTech standalone window installed", "ok");
           setInstallPrompt(null);
         }
         return;
@@ -609,48 +630,21 @@ export const SupportUtilities: React.FC = () => {
       return;
     }
 
-    const origin = window.location.origin;
-    const fname = item.filename || "CuraTech-Pharmacy.url";
-    // Build clean launcher content client-side or via backend endpoint so it never 404s
-    try {
-      if (item.downloadUrl) {
-        const res = await fetch(item.downloadUrl);
-        if (res.ok && !res.headers.get("content-type")?.includes("text/html")) {
-          const blob = await res.blob();
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = fname;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          window.setTimeout(() => URL.revokeObjectURL(url), 3000);
-          flashToast(`Downloaded ${fname}`, "ok");
-          log("DESKTOP_PORTAL_DOWNLOAD", fname);
-          return;
-        }
-      }
-    } catch {
-      // Fallback to deterministic local generation below
+    const targetUrl = item.downloadUrl || item.releasePageUrl || desktopReleasePage;
+    if (targetUrl) {
+      const a = document.createElement("a");
+      a.href = targetUrl;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      if (item.filename) a.download = item.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      flashToast(`Opening native ${item.badge} download (${item.filename || "installer"})`, "ok");
+      log("DESKTOP_INSTALLER_DOWNLOAD", item.filename || item.id);
+      return;
     }
-
-    let content = `[InternetShortcut]\nURL=${origin}\n`;
-    if (fname.endsWith(".webloc")) {
-      content = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>URL</key>\n\t<string>${origin}</string>\n</dict>\n</plist>\n`;
-    } else if (fname.endsWith(".desktop")) {
-      content = `[Desktop Entry]\nVersion=1.0\nType=Application\nName=CuraTech Pharmacy ERP\nExec=xdg-open ${origin}\nTerminal=false\nCategories=Office;MedicalSoftware;\n`;
-    }
-    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = fname;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 3000);
-    flashToast(`Downloaded ${fname}`, "ok");
-    log("DESKTOP_PORTAL_DOWNLOAD", fname);
+    flashToast("Desktop installer URL not configured yet — publish a tag desktop-v1.0.0 in GitHub Actions", "warn");
   };
 
   // ── 4. GST Filing Utility State & Sync ──────────────────────────────────
@@ -803,7 +797,7 @@ export const SupportUtilities: React.FC = () => {
           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
             <div>
               <div className="font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-2">
-                <Sparkles className="w-4 h-4 text-sky-600 dark:text-sky-400" />
+                <LifeBuoy className="w-4 h-4 text-sky-600 dark:text-sky-400" />
                 Support & Operational Utilities
               </div>
               <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">
@@ -872,9 +866,12 @@ export const SupportUtilities: React.FC = () => {
                 </div>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-700/70">
-                <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 px-2.5 py-1 rounded-lg">
+                <a
+                  href={`tel:+${WHATSAPP_HELPDESK_DIGITS}`}
+                  className="text-xs font-semibold text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 px-2.5 py-1 rounded-lg hover:bg-emerald-100 transition-colors"
+                >
                   {WHATSAPP_HELPDESK_DISPLAY}
-                </span>
+                </a>
                 <Button variant="success" size="sm" onClick={() => launchWhatsAppHelpdesk()}>
                   Message Support <ExternalLink className="w-3.5 h-3.5" />
                 </Button>
@@ -890,16 +887,18 @@ export const SupportUtilities: React.FC = () => {
                 <div className="min-w-0">
                   <div className="font-semibold text-sm text-slate-800 dark:text-slate-100">Desktop Application Portal</div>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                    Deploy CuraTech on Windows, macOS, or Linux workstations for fast counter billing and standalone window launch.
+                    Install genuine Tauri 2.0 native apps (.exe, .dmg, .AppImage) with system tray, window isolation, silent printing, and auto-updates.
                   </p>
                 </div>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-700/70">
                 <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  v1.0.0 · Windows / macOS / PWA
+                  {nativeAppActive
+                    ? `Native App v${desktopInfo?.version || "1.0.0"} (${desktopInfo?.platform || "Desktop"})`
+                    : "v1.0.0 · Tauri 2.0 (.exe / .dmg / Linux)"}
                 </span>
                 <Button variant="secondary" size="sm" onClick={() => void openDesktopPortal()}>
-                  Download Portal <ChevronRight className="w-3.5 h-3.5" />
+                  {nativeAppActive ? "Desktop Info & Installers" : "Download Installers"} <ChevronRight className="w-3.5 h-3.5" />
                 </Button>
               </div>
             </div>
@@ -1062,17 +1061,27 @@ export const SupportUtilities: React.FC = () => {
       </Modal>
 
       {/* ── MODAL 2: Desktop Application Download Portal ───────────────────── */}
-      <Modal open={desktopOpen} onClose={() => setDesktopOpen(false)} title="CuraTech Desktop Application Portal" size="md">
+      <Modal open={desktopOpen} onClose={() => setDesktopOpen(false)} title="CuraTech Native Desktop Application (Tauri 2.0)" size="md">
         <div className="space-y-4">
-          <div className="rounded-xl border border-sky-200 dark:border-sky-800 bg-sky-50/60 dark:bg-sky-950/20 p-3.5 flex items-start gap-3">
-            <Laptop className="w-5 h-5 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
-            <div className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              Deploy <b>CuraTech Pharmacy ERP</b> on counter computers for dedicated window mode, instant thermal/A4 invoice printing, and real-time Firebase synchronization.
+          {nativeAppActive ? (
+            <div className="rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/30 p-3.5 flex items-start gap-3">
+              <CheckCircle2 className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              <div className="text-xs text-slate-700 dark:text-slate-200 leading-relaxed">
+                <b>Native Desktop Client Active</b> · Running CuraTech v{desktopInfo?.version || "1.0.0"} on{" "}
+                <span className="uppercase">{desktopInfo?.platform || "Desktop"}</span> ({desktopInfo?.arch || "x64"}) with System Tray, Single-Instance Lock, and Direct OS Print Spooling.
+              </div>
             </div>
-          </div>
+          ) : (
+            <div className="rounded-xl border border-sky-200 dark:border-sky-800 bg-sky-50/60 dark:bg-sky-950/20 p-3.5 flex items-start gap-3">
+              <Laptop className="w-5 h-5 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
+              <div className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                Install <b>CuraTech Pharmacy ERP</b> as a genuine standalone native program powered by <b>Tauri 2.0</b> — dedicated taskbar/dock icon, background System Tray, native silent printing, zero browser URL bar, and automatic updates.
+              </div>
+            </div>
+          )}
 
           {desktopLoading ? (
-            <div className="py-8 text-center text-sm text-slate-500">Loading workstation packages...</div>
+            <div className="py-8 text-center text-sm text-slate-500">Loading native desktop installers...</div>
           ) : (
             <div className="space-y-2.5">
               {desktopReleases.map((rel) => (
@@ -1083,32 +1092,38 @@ export const SupportUtilities: React.FC = () => {
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-semibold text-sm text-slate-800 dark:text-slate-100">{rel.platform}</span>
-                      <Badge tone={rel.actionType === "pwa" ? "green" : "blue"}>{rel.badge}</Badge>
+                      <Badge tone={rel.recommended ? "green" : rel.actionType === "installer" ? "blue" : "slate"}>{rel.badge}</Badge>
                       <span className="text-[11px] text-slate-400">{rel.size}</span>
                     </div>
                     <p className="text-xs text-slate-500 dark:text-slate-400">{rel.description}</p>
                   </div>
                   <Button
                     size="sm"
-                    variant={rel.actionType === "pwa" ? "primary" : "secondary"}
+                    variant={rel.recommended ? "primary" : "secondary"}
                     onClick={() => void handleDesktopAction(rel)}
                     className="shrink-0"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    {rel.actionType === "pwa" ? (installPrompt ? "Install App" : "Install Guide") : "Download"}
+                    {rel.actionType === "pwa" ? (installPrompt ? "Install Web App" : "Browser Guide") : "Download"}
                   </Button>
                 </div>
               ))}
             </div>
           )}
 
-          <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/40 p-3.5 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
-            <div className="font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600" /> Quick Browser App Install (Windows / macOS)
+          <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/40 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+            <div>
+              <div className="font-semibold text-slate-800 dark:text-slate-100">Automated Multi-OS Builds (.msi, .deb, .dmg, latest.json)</div>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">Compiled automatically via GitHub Actions on every release tag (<code>desktop-v*</code>).</p>
             </div>
-            <p>
-              In <b>Google Chrome / Edge</b>, click the install icon in the right side of the address bar (or Menu &rarr; Cast, Save, and Share &rarr; Install CuraTech). In <b>Safari (macOS)</b>, click File &rarr; Add to Dock.
-            </p>
+            <a
+              href={desktopReleasePage}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 font-semibold text-sky-600 dark:text-sky-400 hover:underline shrink-0"
+            >
+              All Releases <ExternalLink className="w-3.5 h-3.5" />
+            </a>
           </div>
         </div>
       </Modal>

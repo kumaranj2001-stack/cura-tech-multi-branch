@@ -3,6 +3,7 @@ import { useStore } from "../store/store";
 import { Card, CardBody, Button, Th, Td, Select, Input, Badge } from "../components/ui";
 import { FileDown } from "lucide-react";
 import { fmtCurrency, fmtDate, fmtDateTime, fmtTime, downloadPDF, isExpired, daysToExpiry } from "../utils/helpers";
+import { nativeSilentPrint } from "../utils/desktopBridge";
 import logoUrl from "../assets/logo.png";
 
 type ReportType = "daily" | "monthly" | "purchases" | "stock" | "expiry" | "pl" | "tax" | "user" | "userSales";
@@ -246,7 +247,9 @@ const Reports: React.FC = () => {
     });
   };
 
-  const printReport = () => window.print();
+  const printReport = () => {
+    void nativeSilentPrint();
+  };
 
   return (
     <div className="space-y-4">
@@ -282,7 +285,7 @@ const Reports: React.FC = () => {
               <div className="bg-[#0284c7] text-white p-4 flex items-center justify-between">
                 <div className="flex items-center gap-3">
                   <div className="w-12 h-12 rounded-xl bg-white flex items-center justify-center p-1.5 shrink-0 shadow-sm">
-                    <img src={logoUrl} alt="CuraTech" className="w-9 h-9 object-contain" />
+                    <img src={logoUrl} alt="CuraTech Pharmacy print report logo" width={36} height={20} decoding="async" className="w-9 h-9 object-contain" />
                   </div>
                   <div>
                     <div className="text-xl font-bold tracking-tight leading-tight">CURATECH</div>
@@ -304,7 +307,7 @@ const Reports: React.FC = () => {
             {/* Standard screen view header */}
             <div className="print:hidden">
               <div className="flex flex-wrap items-center gap-2 mb-1">
-                <h2 className="text-xl font-bold">CuraTech — Report</h2>
+                <h2 className="text-xl font-bold">CuraTech Report</h2>
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-teal-200 dark:border-teal-800 bg-teal-50 dark:bg-teal-900/30 px-2.5 py-1 text-xs font-semibold text-teal-700 dark:text-teal-300">
                   <span className="w-1.5 h-1.5 rounded-full bg-teal-500" />
                   {scopeLabel}

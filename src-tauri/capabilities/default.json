@@ -1,0 +1,23 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability permissions for CuraTech Pharmacy native desktop shell and hosted portal",
+  "windows": ["main"],
+  "remote": {
+    "urls": [
+      "https://erp.curatechpharma.com/*",
+      "https://*.curatechpharma.com/*",
+      "http://localhost:5173/*",
+      "http://127.0.0.1:4173/*"
+    ]
+  },
+  "permissions": [
+    "core:default",
+    "core:window:allow-show",
+    "core:window:allow-hide",
+    "core:window:allow-set-focus",
+    "core:window:allow-print",
+    "shell:allow-open",
+    "updater:default"
+  ]
+}

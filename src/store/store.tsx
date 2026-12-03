@@ -20,6 +20,7 @@ const SESSION_KEY = "curatech_pharma_session_v3";
 const LEGACY_SESSION_KEY = "guru_pharma_session_v3";
 const BRANCH_SESSION_KEY = "curatech_pharma_session_branch_v3";
 const LEGACY_BRANCH_SESSION_KEY = "guru_pharma_session_branch_v3";
+const TOKEN_SESSION_KEY = "curatech_auth_token_v3";
 
 const COLLECTIONS = {
   branches: "gp_branches",
@@ -970,10 +971,27 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     sessionStorage.setItem(SESSION_KEY, JSON.stringify(user));
     setCurrentUser(user);
 
+    // Acquire cryptographic server session token asynchronously for API calls
+    fetch("/api/auth/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username: user.username, password }),
+    })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => {
+        if (json?.sessionToken) {
+          try {
+            sessionStorage.setItem(TOKEN_SESSION_KEY, String(json.sessionToken));
+          } catch {}
+        }
+      })
+      .catch(() => {});
+
     if (user.role !== "developer" && user.role !== "superadmin") {
       const branch = user.branchId ? fullDataRef.current.branches.find((b) => b.id === user.branchId) : undefined;
       if (!branch) {
         sessionStorage.removeItem(SESSION_KEY);
+        sessionStorage.removeItem(TOKEN_SESSION_KEY);
         return { ok: false, message: "No branch is assigned to your account. Contact the Super Admin." };
       }
       setCurrentBranch(branch);
@@ -987,6 +1005,30 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     log("LOGIN", `${user.role} logged in`);
     return { ok: true };
   }, [cloudReady, log]);
+
+  // Automatically attach verified session token to relative /api/* requests
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.fetch !== "function") return;
+    const origFetch = window.fetch.bind(window);
+    window.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (urlStr.startsWith("/api/") && !urlStr.startsWith("/api/auth/")) {
+        try {
+          const token = sessionStorage.getItem(TOKEN_SESSION_KEY);
+          if (token) {
+            const nextHeaders = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined));
+            if (!nextHeaders.has("Authorization")) nextHeaders.set("Authorization", `Bearer ${token}`);
+            if (!nextHeaders.has("x-session-token")) nextHeaders.set("x-session-token", token);
+            return origFetch(input, { ...init, headers: nextHeaders });
+          }
+        } catch {}
+      }
+      return origFetch(input, init);
+    };
+    return () => {
+      window.fetch = origFetch;
+    };
+  }, []);
 
   const logout = useCallback(() => {
     const user = currentUserRef.current;
@@ -1004,6 +1046,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
     sessionStorage.removeItem(SESSION_KEY);
     sessionStorage.removeItem(BRANCH_SESSION_KEY);
+    sessionStorage.removeItem(TOKEN_SESSION_KEY);
     setCurrentUser(null);
     setCurrentBranch(null);
     setViewBranchId(null);

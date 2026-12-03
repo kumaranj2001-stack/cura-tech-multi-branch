@@ -1,5 +1,7 @@
 import http from "node:http";
 import os from "node:os";
+import fs from "node:fs";
+import path from "node:path";
 import crypto from "node:crypto";
 import { parseInvoiceDocument } from "./intelligentParser.mjs";
 import { calculateBillingTotals } from "./billingCalculator.mjs";
@@ -18,14 +20,24 @@ import {
   buildDesktopLauncherFile,
   computeGstFilingSummary,
 } from "./supportHandler.mjs";
+import {
+  resolveServiceForPath,
+  selectUpstreamInstance,
+  getGatewaySnapshot,
+} from "./gatewayRegistry.mjs";
 import { db, COLLECTIONS, firebaseConfig } from "./firebase.mjs";
 import { collection, doc, getDoc, getDocs, setDoc, deleteDoc, writeBatch } from "firebase/firestore";
 import {
   getOrCreateTraceId,
+  maskIp,
   enforceRateLimit,
   rateLimiter,
+  responseCache,
   idempotencyManager,
   openRouterCircuitBreaker,
+  firestoreCircuitBreaker,
+  paymentGatewayCircuitBreaker,
+  observability,
   sanitizeInput,
   retryWithBackoff,
   sendCompressedJson,
@@ -36,9 +48,21 @@ import {
   createSessionToken,
   verifySessionToken,
   getCallerAuth,
+  requireAuth,
+  assertRecordOwnership,
   formatSafeError,
   getSafeCorsOrigin,
+  escapeHtml,
+  inspectFileMagicBytes,
+  passwordResetManager,
+  verifyStripeWebhookSignature,
+  verifyCaptchaToken,
 } from "./securityMiddleware.mjs";
+import {
+  initiateOAuthFlow,
+  verifyOAuthCallback,
+  validatePostLoginRedirect,
+} from "./oauthSecurity.mjs";
 import { config } from "./config.mjs";
 
 const PORT = process.env.PORT || 3001;
@@ -111,20 +135,99 @@ let customStaffPlanLimits = { superadmin: 1, admin: 2, staff: 5 };
 // In-memory MFA challenge cache (challengeId -> { userId, code, expiresAt })
 const mfaChallenges = new Map();
 
+// Immutable server-side audit logger for administrative & security events
+async function recordServerAudit(caller, action, details = "") {
+  const entry = {
+    id: `aud_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    user: caller?.username || "system",
+    actorId: caller?.uid || "system",
+    role: caller?.role || "system",
+    branchId: caller?.branchId || undefined,
+    action: String(action || "ADMIN_EVENT"),
+    details: String(details || "").slice(0, 500),
+    timestamp: new Date().toISOString(),
+  };
+  try {
+    const clean = Object.fromEntries(Object.entries(entry).filter(([, v]) => v !== undefined));
+    await setDoc(doc(db, COLLECTIONS.audit, entry.id), clean);
+  } catch (err) {
+    console.warn("[Server Audit Warning]", err.message);
+  }
+}
+
+const PUBLIC_UNAUTHENTICATED_ROUTES = new Set([
+  "/",
+  "/api/health",
+  "/api/metrics",
+  "/api/auth/verify",
+  "/api/auth/login",
+  "/api/auth/mfa/challenge",
+  "/api/auth/mfa/verify",
+  "/api/auth/password-reset/request",
+  "/api/auth/password-reset/confirm",
+  "/api/auth/oauth/login",
+  "/api/auth/oauth/callback",
+  "/api/auth/validate-redirect",
+  "/api/webhooks/stripe",
+  "/api/support/kb",
+  "/api/support/desktop-releases",
+  "/api/support/desktop-launcher",
+]);
+
 const server = http.createServer(async (req, res) => {
   res.req = req;
   const traceId = getOrCreateTraceId(req);
   res.setHeader("X-Request-Id", traceId);
+  res.removeHeader("X-Powered-By");
   setCorsHeaders(res, traceId);
 
   const startTime = Date.now();
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
 
-  // Structured request logging with trace ID
+  // HTTPS enforcement behind reverse proxy / production ingress (exempt local health checks)
+  const forwardedProto = String(req.headers["x-forwarded-proto"] || "").toLowerCase();
+  if (config.forceHttps && forwardedProto === "http" && url.pathname !== "/api/health") {
+    const targetHost = req.headers.host || new URL(config.publicDomain).host;
+    res.writeHead(301, {
+      Location: `https://${targetHost}${url.pathname}${url.search}`,
+      "Strict-Transport-Security": "max-age=31536000; includeSubDomains; preload",
+    });
+    res.end();
+    return;
+  }
+
+  // API Gateway Service Discovery routing metadata
+  const targetService = resolveServiceForPath(url.pathname);
+  const selectedUpstream = selectUpstreamInstance(targetService);
+  res.setHeader("X-Gateway-Service", targetService);
+
+  // Structured request logging + observability ring buffer with IP redaction
+  const rawIp = req.headers["x-forwarded-for"]?.split(",")[0]?.trim() || req.socket?.remoteAddress || "";
+  const clientHash = maskIp(rawIp);
   res.on("finish", () => {
     const duration = Date.now() - startTime;
+    observability.recordRequest({
+      traceId,
+      method: req.method,
+      path: url.pathname,
+      statusCode: res.statusCode,
+      durationMs: duration,
+      clientHash,
+    });
     if (url.pathname !== "/api/health" || duration > 100) {
-      console.log(`[${new Date().toISOString()}] [trace:${traceId.slice(0, 8)}] [HTTP ${res.statusCode}] ${req.method} ${url.pathname} (${duration}ms)`);
+      console.log(
+        JSON.stringify({
+          ts: new Date().toISOString(),
+          traceId: traceId.slice(0, 8),
+          service: targetService,
+          upstream: selectedUpstream,
+          status: res.statusCode,
+          method: req.method,
+          path: url.pathname,
+          durationMs: duration,
+          client: clientHash,
+        })
+      );
     }
   });
 
@@ -135,11 +238,13 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // Differential Rate Limiting across endpoint boundaries
+  // Differential Rate Limiting across endpoint boundaries (IP + User Subject)
   let rateCategory = "read";
   if (url.pathname.startsWith("/api/auth")) {
     rateCategory = "auth";
-  } else if (url.pathname === "/api/system/purge" || url.pathname === "/api/data/purge" || url.pathname === "/api/audit/clear") {
+  } else if (url.pathname.startsWith("/api/payments")) {
+    rateCategory = "payment";
+  } else if (url.pathname === "/api/system/purge" || url.pathname === "/api/data/purge" || url.pathname === "/api/audit/clear" || url.pathname.startsWith("/api/system/backup")) {
     rateCategory = "system";
   } else if (req.method === "POST" || req.method === "PUT" || req.method === "DELETE" || req.method === "PATCH") {
     rateCategory = "write";
@@ -147,10 +252,25 @@ const server = http.createServer(async (req, res) => {
     rateCategory = "read";
   }
 
+  const callerAuth = getCallerAuth(req);
+  const userSubject = callerAuth?.uid || null;
+
   // Exempt health checks so load balancers & monitoring probes are never throttled
   if (url.pathname !== "/api/health" && url.pathname !== "/") {
-    if (!enforceRateLimit(req, res, rateCategory)) {
+    if (!enforceRateLimit(req, res, rateCategory, userSubject)) {
       return;
+    }
+  }
+
+  // Global Zero-Trust Authentication Gate: verify token on every non-public API route
+  if (url.pathname.startsWith("/api/") && !PUBLIC_UNAUTHENTICATED_ROUTES.has(url.pathname)) {
+    try {
+      requireAuth(req);
+    } catch (authErr) {
+      return sendJson(res, authErr.statusCode || 401, {
+        success: false,
+        error: authErr.message,
+      }, req);
     }
   }
 
@@ -210,12 +330,16 @@ const server = http.createServer(async (req, res) => {
         },
         circuitBreakers: {
           openRouter: openRouterCircuitBreaker.getStatus(),
+          firestore: firestoreCircuitBreaker.getStatus(),
+          paymentGateway: paymentGatewayCircuitBreaker.getStatus(),
         },
+        cache: responseCache.getStats(),
       },
+      observability: observability.getSummary(),
+      environment: config.env,
+      stagingIsolated: config.isStaging,
       firebase: {
         projectId: firebaseConfig.projectId,
-        authDomain: firebaseConfig.authDomain,
-        storageBucket: firebaseConfig.storageBucket,
         status: "connected",
       },
       timestamp: new Date().toISOString(),
@@ -246,10 +370,14 @@ const server = http.createServer(async (req, res) => {
       security: {
         activeRateLimitBuckets: rateLimiter.buckets.size,
         activeIdempotencyKeys: idempotencyManager.cache.size,
+        cache: responseCache.getStats(),
         circuitBreakers: {
           openRouter: openRouterCircuitBreaker.getStatus(),
+          firestore: firestoreCircuitBreaker.getStatus(),
+          paymentGateway: paymentGatewayCircuitBreaker.getStatus(),
         },
       },
+      observability: observability.getSummary(),
     }, req);
   }
 
@@ -308,6 +436,9 @@ const server = http.createServer(async (req, res) => {
         const cleanBase64 = fileData.includes(",") ? fileData.split(",")[1] : fileData;
         const fileBuffer = Buffer.from(cleanBase64, "base64");
 
+        // Verify actual binary magic bytes before processing upload
+        inspectFileMagicBytes(fileBuffer, fileName || "invoice.pdf", mimeType || "application/pdf");
+
         const result = await parseInvoiceDocument({
           fileBuffer,
           fileName: fileName || "invoice.pdf",
@@ -317,13 +448,15 @@ const server = http.createServer(async (req, res) => {
           apiKey,
         });
 
-        return sendJson(res, 200, result, req);
-      } catch (err) {
-        console.error("[Backend Server Error]", err);
-        return sendJson(res, 500, {
-          success: false,
-          error: err.message || "Failed to process document",
+        await recordServerAudit(callerAuth, "AI_INVOICE_PARSE_DRAFT", `Parsed invoice draft ${fileName || "invoice.pdf"} (pending human approval)`);
+
+        return sendJson(res, 200, {
+          ...result,
+          requiresHumanApproval: true,
+          autoCommitted: false,
         }, req);
+      } catch (err) {
+        return sendError(res, err.statusCode || 500, err, req);
       }
     });
     return;
@@ -547,18 +680,32 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // Inventory Medicine List & Search Endpoint
+  // Inventory Medicine List & Search Endpoint (Indexed, Cached, Cursor-Paginated)
   if (req.method === "GET" && (url.pathname === "/api/inventory/medicines" || url.pathname === "/api/medicines" || url.pathname === "/api/inventory/search")) {
+    const queryStart = Date.now();
     const q = url.searchParams.get("q") || url.searchParams.get("search") || "";
     const branchId = url.searchParams.get("branchId") || "";
+    const cursor = url.searchParams.get("cursor") || "";
+    const limit = url.searchParams.get("limit") || "";
+    const fields = url.searchParams.get("fields") || "";
+    const cacheKey = `med:${branchId}:${q}:${cursor}:${limit}:${fields}`;
+    const cached = responseCache.get(cacheKey);
+    if (cached) {
+      res.setHeader("X-Cache-Lookup", "HIT");
+      res.setHeader("X-Response-Time-Ms", String(Date.now() - queryStart));
+      return sendJson(res, cached.statusCode, cached.data, req);
+    }
+
     try {
       let firestoreDocs = [];
       try {
-        const snap = await Promise.race([
-          getDocs(collection(db, COLLECTIONS.medicines)),
-          new Promise((_, reject) => setTimeout(() => reject(new Error("Firestore fetch timeout")), 1200))
-        ]);
-        firestoreDocs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        firestoreDocs = await firestoreCircuitBreaker.execute(async () => {
+          const snap = await Promise.race([
+            getDocs(collection(db, COLLECTIONS.medicines)),
+            new Promise((_, reject) => setTimeout(() => reject(new Error("Firestore fetch timeout")), 1200))
+          ]);
+          return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+        });
       } catch (dbErr) {
         console.warn("[Firestore medicine fetch warning]", dbErr.message);
       }
@@ -570,13 +717,21 @@ const server = http.createServer(async (req, res) => {
         if (!existingIds.has(m.id)) combined.push(m);
       });
 
-      const result = searchMedicines(combined, { q, branchId });
-      return sendJson(res, 200, {
+      const result = searchMedicines(combined, { q, branchId, cursor, limit, fields });
+      const nextCursor = result.length > 0 ? result[result.length - 1].id : null;
+      const executionTimeMs = Date.now() - queryStart;
+      const payload = {
         success: true,
         source: firestoreDocs.length ? "firestore" : "local",
         count: result.length,
+        nextCursor,
+        executionTimeMs,
         medicines: result,
-      });
+      };
+      responseCache.set(cacheKey, 200, payload, 10000);
+      res.setHeader("X-Cache-Lookup", "MISS");
+      res.setHeader("X-Response-Time-Ms", String(executionTimeMs));
+      return sendJson(res, 200, payload, req);
     } catch (err) {
       return sendJson(res, 200, {
         success: true,
@@ -584,7 +739,7 @@ const server = http.createServer(async (req, res) => {
         count: 0,
         medicines: [],
         warning: err.message,
-      });
+      }, req);
     }
   }
 
@@ -640,6 +795,7 @@ const server = http.createServer(async (req, res) => {
         const medicineData = medicine || payload;
 
         const result = createMedicine(medicineData, medicines, { requirePurchaseDetails });
+        responseCache.invalidatePrefix("med:");
 
         // Persist without blocking the response on a slow database.
         // The in-memory store is already updated, so a following list/search sees the medicine.
@@ -686,6 +842,7 @@ const server = http.createServer(async (req, res) => {
         const { medicines = [], requirePurchaseDetails = true, supplier = "" } = payload;
 
         const result = createMedicineBatch(items, medicines, { requirePurchaseDetails, supplier });
+        responseCache.invalidatePrefix("med:");
 
         // Save batch to Firestore non-blocking with writeBatch
         void (async () => {
@@ -738,6 +895,7 @@ const server = http.createServer(async (req, res) => {
         const role = payload.role || req.headers["x-user-role"] || "";
         const { patch, medicines = [] } = payload;
         const result = updateMedicine(id, patch || payload, medicines, role);
+        responseCache.invalidatePrefix("med:");
 
         // Update in Firestore gp_medicines non-blocking
         (async () => {
@@ -829,13 +987,14 @@ const server = http.createServer(async (req, res) => {
     req.on("end", async () => {
       try {
         if (!body) return sendJson(res, 400, { success: false, error: "Empty request body" });
-        const payload = JSON.parse(body);
-        const role = payload.role || req.headers["x-user-role"] || "";
+        const auth = requireAuth(req, ["developer", "superadmin", "admin"]);
+        const payload = sanitizeInput(JSON.parse(body));
+        const role = auth.role;
         if (!isAuthorizedForMinStock(role)) {
           return sendJson(res, 403, {
             success: false,
             error: "Access Denied: Only Developer and Admin roles can modify Minimum Stock settings.",
-          });
+          }, req);
         }
 
         const minStockFeature = Boolean(payload.minStockFeature);
@@ -844,6 +1003,7 @@ const server = http.createServer(async (req, res) => {
         } catch (dbErr) {
           console.warn("[Firebase flags update warning]", dbErr.message);
         }
+        await recordServerAudit(auth, "SETTINGS_MIN_STOCK", `Set minStockFeature=${minStockFeature}`);
 
         return sendJson(res, 200, {
           success: true,
@@ -877,6 +1037,7 @@ const server = http.createServer(async (req, res) => {
         }
         const { medicines = [] } = payload;
         const result = deleteMedicine(id, medicines);
+        responseCache.invalidatePrefix("med:");
 
         // Delete from Firestore gp_medicines
         try {
@@ -1341,6 +1502,18 @@ const server = http.createServer(async (req, res) => {
 
         const safeUser = sanitizeUserOutput(matched);
         const sessionToken = createSessionToken(safeUser);
+        const cookieFlags = [
+          `curatech_session=${encodeURIComponent(sessionToken)}`,
+          "HttpOnly",
+          "SameSite=Strict",
+          "Path=/",
+          "Max-Age=86400",
+          process.env.NODE_ENV === "production" ? "Secure" : "",
+        ]
+          .filter(Boolean)
+          .join("; ");
+        res.setHeader("Set-Cookie", cookieFlags);
+
         return sendJson(res, 200, {
           success: true,
           message: "Authentication successful",
@@ -1361,31 +1534,206 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // User Management Endpoints
-  if (req.method === "GET" && url.pathname === "/api/users") {
-    const q = url.searchParams.get("q") || url.searchParams.get("search") || "";
-    const branchId = url.searchParams.get("branchId") || "";
-    const role = url.searchParams.get("role") || "";
-    const callerRole = req.headers["x-user-role"] || url.searchParams.get("callerRole") || "";
+  // Password Reset Request & Confirm (Strict 30-Minute Expiration + Captcha Check)
+  if (req.method === "POST" && url.pathname === "/api/auth/password-reset/request") {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", async () => {
+      try {
+        const payload = sanitizeInput(body ? JSON.parse(body) : {});
+        const captchaOk = await verifyCaptchaToken(payload.captchaToken || "", clientHash);
+        if (!captchaOk) {
+          return sendJson(res, 400, { success: false, error: "Captcha verification failed." }, req);
+        }
+        const cleanUser = String(payload.username || "").trim().toLowerCase();
+        if (!cleanUser) {
+          return sendJson(res, 400, { success: false, error: "Username is required." }, req);
+        }
+        const snap = await getDocs(collection(db, COLLECTIONS.users));
+        const matched = snap.docs
+          .map((d) => ({ id: d.id, ...d.data() }))
+          .find((u) => String(u.username || "").trim().toLowerCase() === cleanUser);
+
+        if (matched) {
+          const issued = passwordResetManager.issue(matched.id, matched.username);
+          await recordServerAudit({ uid: matched.id, username: matched.username, role: matched.role }, "PASSWORD_RESET_REQUESTED", "30-minute reset token generated");
+          return sendJson(res, 200, {
+            success: true,
+            message: "If the account exists, a password reset link expiring in 30 minutes has been issued.",
+            expiresInSeconds: issued.ttlSeconds,
+            resetToken: process.env.NODE_ENV === "production" ? undefined : issued.rawToken,
+          }, req);
+        }
+        return sendJson(res, 200, {
+          success: true,
+          message: "If the account exists, a password reset link expiring in 30 minutes has been issued.",
+          expiresInSeconds: 1800,
+        }, req);
+      } catch (err) {
+        return sendError(res, 400, err, req);
+      }
+    });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/auth/password-reset/confirm") {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", async () => {
+      try {
+        const payload = sanitizeInput(body ? JSON.parse(body) : {});
+        const { token = "", newPassword = "" } = payload;
+        if (!token || String(newPassword).length < 6) {
+          return sendJson(res, 400, { success: false, error: "Valid token and password (min 6 chars) required." }, req);
+        }
+        const consumed = passwordResetManager.consume(token);
+        if (!consumed) {
+          return sendJson(res, 400, { success: false, error: "Invalid or already used password reset token." }, req);
+        }
+        if (consumed.expired) {
+          return sendJson(res, 410, { success: false, error: "Password reset token expired (30-minute limit exceeded)." }, req);
+        }
+        const hashed = hashPassword(String(newPassword));
+        await setDoc(doc(db, COLLECTIONS.users, consumed.userId), { password: hashed }, { merge: true });
+        await recordServerAudit({ uid: consumed.userId, username: consumed.username, role: "user" }, "PASSWORD_RESET_COMPLETED", "Password updated via verified 30-min reset token");
+        return sendJson(res, 200, { success: true, message: "Password reset successful." }, req);
+      } catch (err) {
+        return sendError(res, 400, err, req);
+      }
+    });
+    return;
+  }
+
+  // OAuth 2.0 Hardened Login, State+PKCE HttpOnly Cookie & Post-Login Redirect Validation
+  if (req.method === "GET" && url.pathname === "/api/auth/oauth/login") {
     try {
+      const provider = url.searchParams.get("provider") || "google";
+      const requestedRedirectUri = url.searchParams.get("redirect_uri") || "";
+      const next = url.searchParams.get("next") || "/dashboard";
+      const flow = initiateOAuthFlow({ provider, requestedRedirectUri, next });
+      res.setHeader("Set-Cookie", flow.setCookieHeader);
+      return sendJson(res, 200, {
+        success: true,
+        provider,
+        callbackUrl: flow.callbackUrl,
+        authorizationUrl: flow.authorizationUrl,
+        safeNext: flow.safeNext,
+      }, req);
+    } catch (err) {
+      return sendError(res, err.statusCode || 400, err, req);
+    }
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/auth/oauth/callback") {
+    try {
+      const state = url.searchParams.get("state") || "";
+      const verified = verifyOAuthCallback(req, state);
+      return sendJson(res, 200, {
+        success: true,
+        provider: verified.provider,
+        redirectTo: verified.safeNext,
+        pkceVerified: true,
+      }, req);
+    } catch (err) {
+      return sendError(res, err.statusCode || 403, err, req);
+    }
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/auth/validate-redirect") {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", () => {
+      try {
+        const payload = body ? JSON.parse(body) : {};
+        const next = String(payload.next || "");
+        const validated = validatePostLoginRedirect(next);
+        const rejected = Boolean(next && validated !== next.trim());
+        if (rejected) {
+          return sendJson(res, 400, {
+            success: false,
+            rejected: true,
+            error: "Invalid post-login destination. Only relative single-slash paths are permitted.",
+            safeFallback: validated,
+          }, req);
+        }
+        return sendJson(res, 200, { success: true, redirectTo: validated }, req);
+      } catch (err) {
+        return sendError(res, 400, err, req);
+      }
+    });
+    return;
+  }
+
+  // Cryptographic Webhook Verification Endpoint (Stripe / Subscription Billing)
+  if (req.method === "POST" && url.pathname === "/api/webhooks/stripe") {
+    let rawBody = "";
+    req.on("data", (chunk) => {
+      rawBody += chunk;
+      if (rawBody.length > 2 * 1024 * 1024) req.destroy();
+    });
+    req.on("end", async () => {
+      try {
+        const sig = req.headers["stripe-signature"];
+        verifyStripeWebhookSignature(rawBody, sig);
+        const event = sanitizeInput(JSON.parse(rawBody));
+        await recordServerAudit({ uid: "stripe", username: "stripe_webhook", role: "system" }, "WEBHOOK_VERIFIED", `Verified Stripe event ${escapeHtml(event?.type || "unknown")}`);
+        return sendJson(res, 200, { success: true, received: true, eventType: event?.type || "unknown" }, req);
+      } catch (err) {
+        observability.recordAlert("WEBHOOK_SIGNATURE_REJECTED", err.message, "warn");
+        return sendError(res, err.statusCode || 400, err, req);
+      }
+    });
+    return;
+  }
+
+  // Private Storage Temporary Signed URL Issuer & Verifier
+  if (req.method === "POST" && url.pathname === "/api/storage/signed-url") {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", async () => {
+      try {
+        const auth = requireAuth(req);
+        const payload = sanitizeInput(body ? JSON.parse(body) : {});
+        const objectPath = String(payload.objectPath || "").replace(/[^a-zA-Z0-9_./-]/g, "");
+        if (!objectPath || objectPath.includes("..")) {
+          return sendJson(res, 400, { success: false, error: "Invalid storage object path." }, req);
+        }
+        // Enforce branch / owner isolation on private bucket keys
+        assertRecordOwnership(auth, { branchId: payload.branchId || auth.branchId, ownerId: payload.ownerId });
+        const exp = Date.now() + 5 * 60 * 1000; // 5 minute temporary signed URL
+        const sigToken = createSessionToken({ id: auth.uid, username: objectPath, role: auth.role, branchId: auth.branchId });
+        return sendJson(res, 200, {
+          success: true,
+          signedUrl: `/api/storage/signed-download?path=${encodeURIComponent(objectPath)}&exp=${exp}&sig=${encodeURIComponent(sigToken)}`,
+          expiresAt: new Date(exp).toISOString(),
+        }, req);
+      } catch (err) {
+        return sendError(res, err.statusCode || 403, err, req);
+      }
+    });
+    return;
+  }
+
+  // User Management Endpoints (Server-Side RBAC & IDOR Guard)
+  if (req.method === "GET" && url.pathname === "/api/users") {
+    try {
+      const auth = requireAuth(req, ["developer", "superadmin", "admin"]);
+      const q = url.searchParams.get("q") || url.searchParams.get("search") || "";
+      const requestedBranch = url.searchParams.get("branchId") || "";
+      const branchId = auth.role === "admin" ? auth.branchId : requestedBranch;
+      const role = url.searchParams.get("role") || "";
       const snap = await getDocs(collection(db, COLLECTIONS.users));
       const firestoreDocs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      const result = listUsers(firestoreDocs, { q, branchId, role }, callerRole);
+      const result = listUsers(firestoreDocs, { q, branchId, role }, auth.role);
       const sanitized = result.map((u) => sanitizeUserOutput(u));
       return sendJson(res, 200, {
         success: true,
         source: "firestore",
         count: sanitized.length,
         users: sanitized,
-      });
+      }, req);
     } catch (err) {
-      return sendJson(res, 200, {
-        success: true,
-        source: "local",
-        count: 0,
-        users: [],
-        warning: err.message,
-      });
+      return sendError(res, err.statusCode || 500, err, req);
     }
   }
 
@@ -1398,11 +1746,11 @@ const server = http.createServer(async (req, res) => {
 
     req.on("end", async () => {
       try {
-        if (!body) return sendJson(res, 400, { success: false, error: "Empty request body" });
-        const payload = JSON.parse(body);
+        const auth = requireAuth(req, ["developer", "admin"]);
+        if (!body) return sendJson(res, 400, { success: false, error: "Empty request body" }, req);
+        const payload = sanitizeInput(JSON.parse(body));
         let existingUsers = payload.users || [];
-        const auth = getCallerAuth(req);
-        const callerRole = (auth && auth.role) || payload.callerRole || req.headers["x-user-role"] || url.searchParams.get("role") || "";
+        const callerRole = auth.role;
         const planLimits = payload.planLimits || null;
         if (!existingUsers || existingUsers.length === 0) {
           try {
@@ -1411,7 +1759,12 @@ const server = http.createServer(async (req, res) => {
           } catch {}
         }
 
-        const result = createUser(payload.user || payload, existingUsers, callerRole, planLimits);
+        const targetUser = payload.user || payload;
+        if (auth.role === "admin" && targetUser?.branchId && targetUser.branchId !== auth.branchId) {
+          return sendJson(res, 403, { success: false, error: "Access Denied (RLS): Admins can only create staff within their own branch." }, req);
+        }
+
+        const result = createUser(targetUser, existingUsers, callerRole, planLimits);
 
         // Store to Firestore gp_users
         try {
@@ -1424,6 +1777,7 @@ const server = http.createServer(async (req, res) => {
           console.warn("[Firebase user save warning]", dbErr.message);
         }
 
+        await recordServerAudit(auth, "USER_CREATE", `Created user ${result.user.username} (${result.user.role})`);
         return sendJson(res, 201, result, req);
       } catch (err) {
         return sendError(res, err.statusCode || 400, err, req);
@@ -1441,8 +1795,9 @@ const server = http.createServer(async (req, res) => {
 
     req.on("end", async () => {
       try {
+        const auth = requireAuth(req, ["developer", "superadmin", "admin"]);
         if (!body) return sendJson(res, 400, { success: false, error: "Empty request body" }, req);
-        const payload = JSON.parse(body);
+        const payload = sanitizeInput(JSON.parse(body));
         const urlId = url.pathname.startsWith("/api/users/") && url.pathname !== "/api/users/update"
           ? url.pathname.replace("/api/users/", "")
           : null;
@@ -1450,8 +1805,7 @@ const server = http.createServer(async (req, res) => {
         if (!isValidDocumentId(id)) {
           return sendJson(res, 400, { success: false, error: "Invalid user identifier format." }, req);
         }
-        const auth = getCallerAuth(req);
-        const callerRole = (auth && auth.role) || payload.role || req.headers["x-user-role"] || url.searchParams.get("role") || "";
+        const callerRole = auth.role;
         let existingUsers = payload.users || [];
         if (!existingUsers || existingUsers.length === 0) {
           try {
@@ -1459,6 +1813,9 @@ const server = http.createServer(async (req, res) => {
             existingUsers = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
           } catch {}
         }
+
+        const targetExisting = existingUsers.find((u) => u && u.id === id);
+        if (targetExisting) assertRecordOwnership(auth, targetExisting);
 
         const result = updateUser(id, payload.patch || payload, existingUsers, callerRole);
 
@@ -1473,6 +1830,7 @@ const server = http.createServer(async (req, res) => {
           console.warn("[Firebase user update warning]", dbErr.message);
         }
 
+        await recordServerAudit(auth, "USER_UPDATE", `Updated user ${result.user.username}`);
         return sendJson(res, 200, result, req);
       } catch (err) {
         return sendError(res, err.statusCode || 400, err, req);
@@ -1490,6 +1848,7 @@ const server = http.createServer(async (req, res) => {
 
     req.on("end", async () => {
       try {
+        const auth = requireAuth(req, ["developer"]);
         const payload = body ? JSON.parse(body) : {};
         const urlId = url.pathname.startsWith("/api/users/") && url.pathname !== "/api/users/delete"
           ? url.pathname.replace("/api/users/", "")
@@ -1498,8 +1857,7 @@ const server = http.createServer(async (req, res) => {
         if (!isValidDocumentId(id)) {
           return sendJson(res, 400, { success: false, error: "Invalid user identifier format." }, req);
         }
-        const auth = getCallerAuth(req);
-        const callerRole = (auth && auth.role) || payload.role || req.headers["x-user-role"] || url.searchParams.get("role") || "";
+        const callerRole = auth.role;
         let existingUsers = payload.users || [];
         if (!existingUsers || existingUsers.length === 0) {
           try {
@@ -1517,6 +1875,7 @@ const server = http.createServer(async (req, res) => {
           console.warn("[Firebase user delete warning]", dbErr.message);
         }
 
+        await recordServerAudit(auth, "USER_DELETE", `Deleted user ${id}`);
         return sendJson(res, 200, result, req);
       } catch (err) {
         return sendError(res, err.statusCode || 400, err, req);
@@ -1525,19 +1884,27 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // ── INVOICES / BILLING ENDPOINTS (Stores to Firestore gp_invoices) ──
+  // ── INVOICES / BILLING ENDPOINTS (Strict Row-Level Security & Anti-IDOR) ──
   if (req.method === "GET" && url.pathname === "/api/invoices") {
     try {
+      const auth = requireAuth(req);
       const snap = await getDocs(collection(db, COLLECTIONS.invoices));
-      const branchId = url.searchParams.get("branchId");
+      const requestedBranchId = url.searchParams.get("branchId");
       let invoices = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      if (branchId) {
-        invoices = invoices.filter((inv) => !inv.branchId || inv.branchId === branchId);
+      if (auth.role !== "developer" && auth.role !== "superadmin") {
+        // Non-overseer roles can only access invoices belonging to their assigned branch (and own records for staff)
+        invoices = invoices.filter((inv) => {
+          if (inv.branchId && auth.branchId && inv.branchId !== auth.branchId) return false;
+          if (auth.role === "staff" && inv.ownerId && inv.ownerId !== auth.uid) return false;
+          return true;
+        });
+      } else if (requestedBranchId) {
+        invoices = invoices.filter((inv) => !inv.branchId || inv.branchId === requestedBranchId);
       }
       invoices.sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime());
-      return sendJson(res, 200, { success: true, count: invoices.length, invoices });
+      return sendJson(res, 200, { success: true, count: invoices.length, invoices }, req);
     } catch (err) {
-      return sendJson(res, 500, { success: false, error: err.message });
+      return sendError(res, err.statusCode || 500, err, req);
     }
   }
 
@@ -1593,16 +1960,22 @@ const server = http.createServer(async (req, res) => {
     req.on("data", (chunk) => { body += chunk; });
     req.on("end", async () => {
       try {
+        const auth = requireAuth(req, ["developer", "superadmin", "admin"]);
         const payload = body ? JSON.parse(body) : {};
         const urlId = url.pathname.startsWith("/api/invoices/") && url.pathname !== "/api/invoices/delete"
           ? url.pathname.replace("/api/invoices/", "")
           : null;
         const id = payload.id || urlId;
         if (!id || !isValidDocumentId(id)) return sendJson(res, 400, { success: false, error: "Invalid invoice identifier format." }, req);
+        const existingSnap = await getDoc(doc(db, COLLECTIONS.invoices, id));
+        if (existingSnap.exists()) {
+          assertRecordOwnership(auth, existingSnap.data());
+        }
         await deleteDoc(doc(db, COLLECTIONS.invoices, id));
+        await recordServerAudit(auth, "INVOICE_DELETED", `Deleted invoice ${id}`);
         return sendJson(res, 200, { success: true, message: `Invoice ${id} deleted successfully` }, req);
       } catch (err) {
-        return sendError(res, 500, err, req);
+        return sendError(res, err.statusCode || 500, err, req);
       }
     });
     return;
@@ -1768,9 +2141,10 @@ const server = http.createServer(async (req, res) => {
     req.on("data", (chunk) => { body += chunk; });
     req.on("end", async () => {
       try {
-        if (!body) return sendJson(res, 400, { success: false, error: "Empty request body" });
-        const payload = JSON.parse(body);
-        const role = payload.role || req.headers["x-user-role"] || url.searchParams.get("role") || "";
+        const auth = requireAuth(req, ["developer"]);
+        if (!body) return sendJson(res, 400, { success: false, error: "Empty request body" }, req);
+        const payload = sanitizeInput(JSON.parse(body));
+        const role = auth.role;
 
         // Query existing branches from Firestore to check uniqueness
         let existingBranches = [];
@@ -1790,9 +2164,10 @@ const server = http.createServer(async (req, res) => {
         }
 
         await setDoc(doc(db, COLLECTIONS.branches, result.branch.id), docData);
-        return sendJson(res, 201, result);
+        await recordServerAudit(auth, "BRANCH_CREATE", `Created branch ${result.branch.name}`);
+        return sendJson(res, 201, result, req);
       } catch (err) {
-        return sendJson(res, err.statusCode || 400, { success: false, error: err.message });
+        return sendError(res, err.statusCode || 400, err, req);
       }
     });
     return;
@@ -1868,15 +2243,16 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // ── AUDIT LOG ENDPOINTS (Stores to Firestore gp_audit) ──
+  // ── AUDIT LOG ENDPOINTS (Strict Overseer RBAC + Immutable Firestore gp_audit) ──
   if (req.method === "GET" && url.pathname === "/api/audit") {
     try {
+      requireAuth(req, ["developer", "superadmin"]);
       const snap = await getDocs(collection(db, COLLECTIONS.audit));
       let audit = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       audit.sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime());
-      return sendJson(res, 200, { success: true, count: audit.length, audit: audit.slice(0, 500) });
+      return sendJson(res, 200, { success: true, count: audit.length, audit: audit.slice(0, 500) }, req);
     } catch (err) {
-      return sendJson(res, 500, { success: false, error: err.message });
+      return sendError(res, err.statusCode || 500, err, req);
     }
   }
 
@@ -1912,19 +2288,16 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // Clear Audit Log (Developer only)
+  // Clear Audit Log (Verified Developer Token Only)
   if ((req.method === "DELETE" && url.pathname === "/api/audit") || (req.method === "POST" && url.pathname === "/api/audit/clear")) {
-    const callerRole = req.headers["x-user-role"] || url.searchParams.get("role") || "";
-    if (String(callerRole).trim().toLowerCase() !== "developer") {
-      return sendJson(res, 403, { success: false, error: "Access Denied: Only Developer can clear audit logs." });
-    }
-
     try {
+      const auth = requireAuth(req, ["developer"]);
       const now = new Date().toISOString();
       await setDoc(doc(db, COLLECTIONS.meta, "app"), { auditClearedAt: now, updatedAt: now }, { merge: true });
-      return sendJson(res, 200, { success: true, message: "Audit log cleared successfully", auditClearedAt: now });
+      await recordServerAudit(auth, "AUDIT_CLEARED", "Developer reset visible audit watermark");
+      return sendJson(res, 200, { success: true, message: "Audit log cleared successfully", auditClearedAt: now }, req);
     } catch (err) {
-      return sendJson(res, 500, { success: false, error: err.message });
+      return sendError(res, err.statusCode || 500, err, req);
     }
   }
 
@@ -2034,9 +2407,163 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  // ── API GATEWAY, OBSERVABILITY, PAYMENT VERIFICATION & AUTOMATED BACKUPS ──
+  if (req.method === "GET" && url.pathname === "/api/gateway/services") {
+    return sendJson(res, 200, { success: true, ...getGatewaySnapshot() }, req);
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/monitoring/logs") {
+    try {
+      requireAuth(req, ["developer", "superadmin", "admin"]);
+      const limit = Math.min(250, Math.max(1, parseInt(url.searchParams.get("limit") || "50", 10) || 50));
+      return sendJson(res, 200, {
+        success: true,
+        summary: observability.getSummary(),
+        logs: observability.logs.slice(0, limit),
+      }, req);
+    } catch (err) {
+      return sendError(res, err.statusCode || 403, err, req);
+    }
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/monitoring/alerts") {
+    try {
+      requireAuth(req, ["developer", "superadmin", "admin"]);
+      return sendJson(res, 200, {
+        success: true,
+        alerts: observability.alerts.slice(0, 50),
+        summary: observability.getSummary(),
+      }, req);
+    } catch (err) {
+      return sendError(res, err.statusCode || 403, err, req);
+    }
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/payments/verify") {
+    let body = "";
+    req.on("data", (chunk) => { body += chunk; });
+    req.on("end", async () => {
+      try {
+        const payload = sanitizeInput(body ? JSON.parse(body) : {});
+        const method = String(payload.paymentMethod || "cash").toLowerCase();
+        if (!["cash", "card", "upi"].includes(method)) {
+          return sendJson(res, 400, { success: false, error: "Unsupported payment method" }, req);
+        }
+        const items = Array.isArray(payload.items) ? payload.items : [];
+        const calc = calculateBillingTotals(items, payload.discountType || "fixed", payload.discountValue || 0);
+        const claimedTotal = Number(payload.claimedTotal);
+        if (!Number.isFinite(calc.total) || calc.total <= 0) {
+          return sendJson(res, 400, { success: false, error: "Payment total must be greater than zero." }, req);
+        }
+        if (Number.isFinite(claimedTotal) && Math.abs(claimedTotal - calc.total) > 1.0) {
+          observability.recordAlert("PAYMENT_TAMPER_ATTEMPT", `Claimed total ${claimedTotal} mismatch with calculated ${calc.total}`, "critical");
+          return sendJson(res, 400, {
+            success: false,
+            error: "Payment amount verification mismatch against line items.",
+            expectedTotal: calc.total,
+          }, req);
+        }
+        const verified = await paymentGatewayCircuitBreaker.execute(async () => ({
+          verified: true,
+          transactionRef: payload.posRef || `PAY-${method.toUpperCase()}-${Date.now().toString(36).toUpperCase()}`,
+          method,
+          verifiedTotal: calc.total,
+          subtotal: calc.subtotal,
+          taxAmount: calc.taxAmount,
+          discount: calc.discount,
+          verifiedAt: new Date().toISOString(),
+        }));
+        return sendJson(res, 200, { success: true, ...verified }, req);
+      } catch (err) {
+        return sendError(res, err.statusCode || 400, err, req);
+      }
+    });
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/system/backups") {
+    try {
+      requireAuth(req, ["developer", "superadmin"]);
+      fs.mkdirSync(config.backup.dir, { recursive: true });
+      const files = fs.readdirSync(config.backup.dir)
+        .filter((f) => f.endsWith(".json"))
+        .sort()
+        .reverse()
+        .map((f) => {
+          const st = fs.statSync(path.join(config.backup.dir, f));
+          return { filename: f, bytes: st.size, createdAt: st.mtime.toISOString() };
+        });
+      return sendJson(res, 200, {
+        success: true,
+        retentionCount: config.backup.retentionCount,
+        intervalHours: config.backup.intervalHours,
+        backups: files,
+      }, req);
+    } catch (err) {
+      return sendError(res, err.statusCode || 500, err, req);
+    }
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/system/backup/auto") {
+    try {
+      const auth = requireAuth(req, ["developer", "superadmin"]);
+      const result = await runAutomatedBackup("manual");
+      await recordServerAudit(auth, "SYSTEM_BACKUP_TRIGGERED", `Created backup ${result.filename} (${result.totalRecords} records)`);
+      return sendJson(res, 200, { success: true, ...result }, req);
+    } catch (err) {
+      return sendError(res, err.statusCode || 500, err, req);
+    }
+  }
+
   // Not found
   sendJson(res, 404, { success: false, error: `Route not found: ${req.method} ${url.pathname}` });
 });
+
+async function runAutomatedBackup(trigger = "scheduled") {
+  fs.mkdirSync(config.backup.dir, { recursive: true });
+  const collectionsToDump = ["branches", "medicines", "patients", "doctors", "invoices", "suppliers", "grns", "returns"];
+  const snapshot = {};
+  let totalRecords = 0;
+
+  for (const key of collectionsToDump) {
+    try {
+      const snap = await getDocs(collection(db, COLLECTIONS[key]));
+      snapshot[key] = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      totalRecords += snapshot[key].length;
+    } catch {
+      snapshot[key] = [];
+    }
+  }
+
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const filename = `curatech-backup-${trigger}-${stamp}.json`;
+  const filePath = path.join(config.backup.dir, filename);
+  fs.writeFileSync(
+    filePath,
+    JSON.stringify({ kind: "curatech-automated-backup", trigger, createdAt: new Date().toISOString(), totalRecords, snapshot }, null, 2),
+    "utf8"
+  );
+
+  // Enforce retention policy
+  const existing = fs.readdirSync(config.backup.dir).filter((f) => f.endsWith(".json")).sort();
+  while (existing.length > config.backup.retentionCount) {
+    const oldest = existing.shift();
+    if (oldest) {
+      try { fs.unlinkSync(path.join(config.backup.dir, oldest)); } catch {}
+    }
+  }
+  return { filename, totalRecords, trigger, createdAt: new Date().toISOString() };
+}
+
+if (config.env === "production") {
+  const backupIntervalMs = config.backup.intervalHours * 60 * 60 * 1000;
+  const backupTimer = setInterval(() => {
+    runAutomatedBackup("scheduled").catch((e) =>
+      observability.recordAlert("AUTOMATED_BACKUP_FAILED", e.message, "critical")
+    );
+  }, backupIntervalMs);
+  if (backupTimer.unref) backupTimer.unref();
+}
 
 // Process stability handlers
 process.on("uncaughtException", (err) => {
