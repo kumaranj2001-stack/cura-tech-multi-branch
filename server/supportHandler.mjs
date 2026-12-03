@@ -176,51 +176,138 @@ export function queryKnowledgeBase(rawQuery = "") {
   };
 }
 
-export function getDesktopReleases(originUrl = "http://localhost:5173") {
-  const cleanOrigin = String(originUrl || "http://localhost:5173").replace(/\/+$/, "");
+export const DEFAULT_VERCEL_URL =
+  process.env.CURATECH_APP_URL ||
+  (process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "") ||
+  "https://cura-tech-multi-branch.vercel.app";
+
+export const GITHUB_REPO = "kumaranj2001-stack/cura-tech-multi-branch";
+export const GITHUB_RELEASES_URL = `https://github.com/${GITHUB_REPO}/releases`;
+export const GITHUB_ACTIONS_URL = `https://github.com/${GITHUB_REPO}/actions/workflows/build-native-apps.yml`;
+
+export async function getDesktopReleases(originUrl = DEFAULT_VERCEL_URL) {
+  const cleanOrigin = String(originUrl || DEFAULT_VERCEL_URL).replace(/\/+$/, "");
+  const vercelUrl = cleanOrigin.includes("vercel.app") ? cleanOrigin : DEFAULT_VERCEL_URL;
+
+  let releaseTag = "v1.0.0";
+  let releaseUrl = GITHUB_RELEASES_URL;
+  let publishedAssets = [];
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    const resp = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+      signal: controller.signal,
+      headers: { Accept: "application/vnd.github+json", "User-Agent": "CuraTech-Pharmacy-ERP" },
+    });
+    clearTimeout(timer);
+    if (resp.ok) {
+      const json = await resp.json();
+      if (json?.tag_name) releaseTag = json.tag_name;
+      if (json?.html_url) releaseUrl = json.html_url;
+      if (Array.isArray(json?.assets)) publishedAssets = json.assets;
+    }
+  } catch {
+    // Fallback cleanly to configured release metadata
+  }
+
+  const findAsset = (ext) =>
+    publishedAssets.find((a) => typeof a?.name === "string" && a.name.toLowerCase().endsWith(ext.toLowerCase()));
+
+  const formatSize = (bytes, fallbackLabel) =>
+    bytes && bytes > 0 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : fallbackLabel;
+
+  const winExe = findAsset(".exe");
+  const winMsi = findAsset(".msi");
+  const macDmg = findAsset(".dmg");
+  const linuxDeb = findAsset(".deb");
+  const linuxRpm = findAsset(".rpm");
+  const androidApk = findAsset(".apk");
+
   return {
-    appName: "CuraTech Pharmacy Desktop",
-    version: "1.0.0",
-    updatedAt: "2026-12-02",
-    appUrl: cleanOrigin,
+    appName: "CuraTech Pharmacy Native Suite",
+    version: releaseTag.replace(/^v/i, ""),
+    releaseTag,
+    updatedAt: "2026-12-04",
+    appUrl: vercelUrl,
+    githubReleasesUrl: releaseUrl,
+    githubActionsUrl: GITHUB_ACTIONS_URL,
     releases: [
       {
+        id: "windows-exe",
+        platform: "Windows 10 / 11 — Setup (.exe)",
+        badge: "Electron · Win64",
+        size: formatSize(winExe?.size, "NSIS Installer"),
+        filename: winExe?.name || `CuraTech-Pharmacy-Setup-${releaseTag.replace(/^v/i, "")}.exe`,
+        downloadUrl: winExe?.browser_download_url || releaseUrl,
+        ready: Boolean(winExe?.browser_download_url),
+        description: "Standalone Electron desktop wrapper for the Vercel web portal with window isolation, taskbar icon, and system tray.",
+        actionType: "installer",
+      },
+      {
+        id: "windows-msi",
+        platform: "Windows 10 / 11 — Enterprise (.msi)",
+        badge: "Electron · MSI",
+        size: formatSize(winMsi?.size, "MSI Package"),
+        filename: winMsi?.name || `CuraTech-Pharmacy-Setup-${releaseTag.replace(/^v/i, "")}.msi`,
+        downloadUrl: winMsi?.browser_download_url || releaseUrl,
+        ready: Boolean(winMsi?.browser_download_url),
+        description: "Per-machine Windows Installer package for silent IT deployment across pharmacy counters.",
+        actionType: "installer",
+      },
+      {
+        id: "macos-dmg",
+        platform: "macOS — Apple Silicon & Intel (.dmg)",
+        badge: "Electron · macOS",
+        size: formatSize(macDmg?.size, "Universal DMG"),
+        filename: macDmg?.name || `CuraTech-Pharmacy-${releaseTag.replace(/^v/i, "")}.dmg`,
+        downloadUrl: macDmg?.browser_download_url || releaseUrl,
+        ready: Boolean(macDmg?.browser_download_url),
+        description: "Native macOS Electron application bundle with Dock badge, menu tray, and auto-connect to Vercel portal.",
+        actionType: "installer",
+      },
+      {
+        id: "linux-deb",
+        platform: "Linux — Ubuntu / Debian (.deb)",
+        badge: "Electron · DEB",
+        size: formatSize(linuxDeb?.size, "Debian Package"),
+        filename: linuxDeb?.name || `CuraTech-Pharmacy-${releaseTag.replace(/^v/i, "")}-amd64.deb`,
+        downloadUrl: linuxDeb?.browser_download_url || releaseUrl,
+        ready: Boolean(linuxDeb?.browser_download_url),
+        description: "Native Debian package with desktop entry and system tray integration for Ubuntu/Debian workstations.",
+        actionType: "installer",
+      },
+      {
+        id: "linux-rpm",
+        platform: "Linux — Fedora / RHEL (.rpm)",
+        badge: "Electron · RPM",
+        size: formatSize(linuxRpm?.size, "RPM Package"),
+        filename: linuxRpm?.name || `CuraTech-Pharmacy-${releaseTag.replace(/^v/i, "")}-x86_64.rpm`,
+        downloadUrl: linuxRpm?.browser_download_url || releaseUrl,
+        ready: Boolean(linuxRpm?.browser_download_url),
+        description: "Native RPM package built via GitHub Actions CI for Fedora, Rocky Linux, and RHEL systems.",
+        actionType: "installer",
+      },
+      {
+        id: "android-apk",
+        platform: "Android — Native App (.apk)",
+        badge: "Capacitor · APK",
+        size: formatSize(androidApk?.size, "Android APK"),
+        filename: androidApk?.name || `CuraTech-Pharmacy-${releaseTag}.apk`,
+        downloadUrl: androidApk?.browser_download_url || releaseUrl,
+        ready: Boolean(androidApk?.browser_download_url),
+        description: "Native Android APK compiled with Capacitor sharing the exact Firebase & Vercel backend logic.",
+        actionType: "installer",
+      },
+      {
         id: "pwa-browser",
-        platform: "Chrome / Edge / Safari (Recommended)",
-        badge: "Instant Install",
-        size: "< 5 MB (Single-File Sync)",
-        description: "Install CuraTech directly as a standalone desktop window with native taskbar icon, full-screen workspace, and automatic cloud updates.",
+        platform: "Web / iOS Safari / Chrome App",
+        badge: "Vercel Live",
+        size: "Instant Launch",
+        downloadUrl: vercelUrl,
+        ready: true,
+        description: "Access CuraTech directly at your Vercel link on any device, or install as an iOS Home Screen / Desktop PWA.",
         actionType: "pwa",
-      },
-      {
-        id: "windows-launcher",
-        platform: "Windows 10 / 11 (.url Shortcut)",
-        badge: "Windows",
-        size: "1 KB",
-        filename: "CuraTech-Pharmacy.url",
-        downloadUrl: `/api/support/desktop-launcher?platform=windows&origin=${encodeURIComponent(cleanOrigin)}`,
-        description: "Lightweight Windows Desktop launcher that opens CuraTech Pharmacy ERP straight from your Desktop or Start Menu.",
-        actionType: "download",
-      },
-      {
-        id: "macos-launcher",
-        platform: "macOS (.webloc Launcher)",
-        badge: "macOS",
-        size: "1 KB",
-        filename: "CuraTech-Pharmacy.webloc",
-        downloadUrl: `/api/support/desktop-launcher?platform=macos&origin=${encodeURIComponent(cleanOrigin)}`,
-        description: "Native macOS internet location launcher for quick Dock or Applications folder placement.",
-        actionType: "download",
-      },
-      {
-        id: "linux-launcher",
-        platform: "Linux Desktop (.desktop Entry)",
-        badge: "Linux",
-        size: "1 KB",
-        filename: "curatech-pharmacy.desktop",
-        downloadUrl: `/api/support/desktop-launcher?platform=linux&origin=${encodeURIComponent(cleanOrigin)}`,
-        description: "Freedesktop application shortcut for Ubuntu, Fedora, and Debian pharmacy workstations.",
-        actionType: "download",
       },
     ],
   };

@@ -368,7 +368,7 @@ const server = http.createServer(async (req, res) => {
                 headers: {
                   Authorization: `Bearer ${effectiveKey}`,
                   "Content-Type": "application/json",
-                  "HTTP-Referer": "https://curatechpharma.local",
+                  "HTTP-Referer": process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "https://cura-tech-multi-branch.vercel.app",
                   "X-Title": "CuraTech Pharma AI Proxy",
                 },
                 body: JSON.stringify({ model, messages, max_tokens, temperature }),
@@ -1966,7 +1966,8 @@ const server = http.createServer(async (req, res) => {
     const reqProto = req.headers["x-forwarded-proto"] || "http";
     const reqHost = req.headers.host || `localhost:${PORT}`;
     const origin = url.searchParams.get("origin") || `${reqProto}://${reqHost}`;
-    return sendJson(res, 200, { success: true, ...getDesktopReleases(origin) }, req);
+    const releases = await getDesktopReleases(origin);
+    return sendJson(res, 200, { success: true, ...releases }, req);
   }
 
   if (req.method === "GET" && url.pathname === "/api/support/desktop-launcher") {

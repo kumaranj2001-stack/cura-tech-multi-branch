@@ -16,6 +16,9 @@ import {
   Search,
   Laptop,
   Shield,
+  Copy,
+  Globe,
+  Smartphone,
 } from "lucide-react";
 import { useStore } from "../store/store";
 import type { GRN, Invoice } from "../store/types";
@@ -378,6 +381,9 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
 }
 
+const DEFAULT_VERCEL_URL = "https://cura-tech-multi-branch.vercel.app";
+const GITHUB_RELEASES_URL = "https://github.com/kumaranj2001-stack/cura-tech-multi-branch/releases";
+
 interface DesktopReleaseItem {
   id: string;
   platform: string;
@@ -385,8 +391,9 @@ interface DesktopReleaseItem {
   size: string;
   filename?: string;
   downloadUrl?: string;
+  ready?: boolean;
   description: string;
-  actionType: "pwa" | "download";
+  actionType: "pwa" | "installer";
 }
 
 export const SupportUtilities: React.FC = () => {
@@ -519,11 +526,17 @@ export const SupportUtilities: React.FC = () => {
     );
   }, [kbFilter]);
 
-  // ── 3. Desktop Application Download Portal State ────────────────────────
+  // ── 3. Desktop & Mobile Application Download Portal State ───────────────
   const [desktopOpen, setDesktopOpen] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [desktopReleases, setDesktopReleases] = useState<DesktopReleaseItem[]>([]);
   const [desktopLoading, setDesktopLoading] = useState(false);
+  const [portalUrl, setPortalUrl] = useState<string>(() => {
+    if (typeof window !== "undefined" && window.location.hostname.includes("vercel.app")) {
+      return window.location.origin;
+    }
+    return DEFAULT_VERCEL_URL;
+  });
 
   useEffect(() => {
     const handler = (e: Event) => {
@@ -534,63 +547,129 @@ export const SupportUtilities: React.FC = () => {
     return () => window.removeEventListener("beforeinstallprompt", handler);
   }, []);
 
+  const buildFallbackNativeReleases = (appUrl: string, assets: { name?: string; size?: number; browser_download_url?: string }[] = [], relUrl = GITHUB_RELEASES_URL): DesktopReleaseItem[] => {
+    const findExt = (ext: string) => assets.find((a) => typeof a?.name === "string" && a.name.toLowerCase().endsWith(ext));
+    const fmtSz = (bytes: number | undefined, fb: string) => (bytes && bytes > 0 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : fb);
+    const exe = findExt(".exe");
+    const msi = findExt(".msi");
+    const dmg = findExt(".dmg");
+    const deb = findExt(".deb");
+    const rpm = findExt(".rpm");
+    const apk = findExt(".apk");
+
+    return [
+      {
+        id: "windows-exe",
+        platform: "Windows 10 / 11 — Setup (.exe)",
+        badge: "Electron · Win64",
+        size: fmtSz(exe?.size, "NSIS Installer"),
+        filename: exe?.name || "CuraTech-Pharmacy-Setup-1.0.0.exe",
+        downloadUrl: exe?.browser_download_url || relUrl,
+        ready: Boolean(exe?.browser_download_url),
+        description: "Standalone Electron desktop wrapper for your Vercel web portal with window isolation, taskbar icon, and system tray.",
+        actionType: "installer",
+      },
+      {
+        id: "windows-msi",
+        platform: "Windows 10 / 11 — Enterprise (.msi)",
+        badge: "Electron · MSI",
+        size: fmtSz(msi?.size, "MSI Package"),
+        filename: msi?.name || "CuraTech-Pharmacy-Setup-1.0.0.msi",
+        downloadUrl: msi?.browser_download_url || relUrl,
+        ready: Boolean(msi?.browser_download_url),
+        description: "Per-machine Windows Installer package for silent multi-counter deployment.",
+        actionType: "installer",
+      },
+      {
+        id: "macos-dmg",
+        platform: "macOS — Apple Silicon & Intel (.dmg)",
+        badge: "Electron · macOS",
+        size: fmtSz(dmg?.size, "Universal DMG"),
+        filename: dmg?.name || "CuraTech-Pharmacy-1.0.0.dmg",
+        downloadUrl: dmg?.browser_download_url || relUrl,
+        ready: Boolean(dmg?.browser_download_url),
+        description: "Native macOS Electron application bundle with Dock badge and system tray integration.",
+        actionType: "installer",
+      },
+      {
+        id: "linux-deb",
+        platform: "Linux — Ubuntu / Debian (.deb)",
+        badge: "Electron · DEB",
+        size: fmtSz(deb?.size, "Debian Package"),
+        filename: deb?.name || "CuraTech-Pharmacy-1.0.0-amd64.deb",
+        downloadUrl: deb?.browser_download_url || relUrl,
+        ready: Boolean(deb?.browser_download_url),
+        description: "Native Debian package for Ubuntu and Debian pharmacy workstations.",
+        actionType: "installer",
+      },
+      {
+        id: "linux-rpm",
+        platform: "Linux — Fedora / RHEL (.rpm)",
+        badge: "Electron · RPM",
+        size: fmtSz(rpm?.size, "RPM Package"),
+        filename: rpm?.name || "CuraTech-Pharmacy-1.0.0-x86_64.rpm",
+        downloadUrl: rpm?.browser_download_url || relUrl,
+        ready: Boolean(rpm?.browser_download_url),
+        description: "Native RPM package automated via GitHub Actions CI for Fedora & RHEL workstations.",
+        actionType: "installer",
+      },
+      {
+        id: "android-apk",
+        platform: "Android — Native App (.apk)",
+        badge: "Capacitor · APK",
+        size: fmtSz(apk?.size, "Android APK"),
+        filename: apk?.name || "CuraTech-Pharmacy-v1.0.0.apk",
+        downloadUrl: apk?.browser_download_url || relUrl,
+        ready: Boolean(apk?.browser_download_url),
+        description: "Native Android APK compiled via Capacitor sharing full Firebase cloud sync and billing workflows.",
+        actionType: "installer",
+      },
+      {
+        id: "pwa-browser",
+        platform: "Web / iOS Safari / Chrome App",
+        badge: "Vercel Live",
+        size: "Instant Launch",
+        downloadUrl: appUrl,
+        ready: true,
+        description: "Run directly via your live Vercel web link or install to iOS Home Screen / Chrome App.",
+        actionType: "pwa",
+      },
+    ];
+  };
+
   const openDesktopPortal = async () => {
     setDesktopOpen(true);
     setDesktopLoading(true);
-    const origin = window.location.origin;
+    const activeOrigin = window.location.hostname.includes("vercel.app") ? window.location.origin : DEFAULT_VERCEL_URL;
+    setPortalUrl(activeOrigin);
     try {
-      const res = await fetch(`/api/support/desktop-releases?origin=${encodeURIComponent(origin)}`);
-      if (res.ok) {
+      const res = await fetch(`/api/support/desktop-releases?origin=${encodeURIComponent(activeOrigin)}`);
+      if (res.ok && res.headers.get("content-type")?.includes("application/json")) {
         const json = await res.json();
-        if (Array.isArray(json.releases)) {
+        if (Array.isArray(json.releases) && json.releases.length > 0) {
+          if (json.appUrl) setPortalUrl(json.appUrl);
           setDesktopReleases(json.releases);
           setDesktopLoading(false);
           return;
         }
       }
     } catch {
-      // Fallback below
+      // Try GitHub Releases API directly below
     }
-    setDesktopReleases([
-      {
-        id: "pwa-browser",
-        platform: "Chrome / Edge / Safari (Recommended)",
-        badge: "Instant Install",
-        size: "< 5 MB (Single-File Sync)",
-        description: "Install CuraTech directly as a standalone desktop window with native taskbar icon and automatic cloud updates.",
-        actionType: "pwa",
-      },
-      {
-        id: "windows-launcher",
-        platform: "Windows 10 / 11 (.url Shortcut)",
-        badge: "Windows",
-        size: "1 KB",
-        filename: "CuraTech-Pharmacy.url",
-        downloadUrl: `/api/support/desktop-launcher?platform=windows&origin=${encodeURIComponent(origin)}`,
-        description: "Lightweight Windows Desktop launcher that opens CuraTech Pharmacy ERP directly.",
-        actionType: "download",
-      },
-      {
-        id: "macos-launcher",
-        platform: "macOS (.webloc Launcher)",
-        badge: "macOS",
-        size: "1 KB",
-        filename: "CuraTech-Pharmacy.webloc",
-        downloadUrl: `/api/support/desktop-launcher?platform=macos&origin=${encodeURIComponent(origin)}`,
-        description: "Native macOS internet location launcher for Dock or Applications placement.",
-        actionType: "download",
-      },
-      {
-        id: "linux-launcher",
-        platform: "Linux Desktop (.desktop Entry)",
-        badge: "Linux",
-        size: "1 KB",
-        filename: "curatech-pharmacy.desktop",
-        downloadUrl: `/api/support/desktop-launcher?platform=linux&origin=${encodeURIComponent(origin)}`,
-        description: "Freedesktop application shortcut for Linux pharmacy workstations.",
-        actionType: "download",
-      },
-    ]);
+
+    try {
+      const ghRes = await fetch("https://api.github.com/repos/kumaranj2001-stack/cura-tech-multi-branch/releases/latest");
+      if (ghRes.ok) {
+        const gh = await ghRes.json();
+        setDesktopReleases(buildFallbackNativeReleases(activeOrigin, gh.assets || [], gh.html_url || GITHUB_RELEASES_URL));
+        setDesktopLoading(false);
+        return;
+      }
+    } catch {
+      // Static fallback below
+    }
+
+    setDesktopReleases(buildFallbackNativeReleases(activeOrigin));
     setDesktopLoading(false);
   };
 
@@ -600,57 +679,19 @@ export const SupportUtilities: React.FC = () => {
         await installPrompt.prompt();
         const choice = await installPrompt.userChoice;
         if (choice.outcome === "accepted") {
-          flashToast("CuraTech Desktop App installed", "ok");
+          flashToast("CuraTech App installed", "ok");
           setInstallPrompt(null);
         }
         return;
       }
-      flashToast("Use browser menu -> 'Install CuraTech' or 'Add to Dock' for standalone window mode", "ok");
+      flashToast("Use browser menu -> 'Install CuraTech' (Desktop) or Share -> 'Add to Home Screen' (iOS)", "ok");
       return;
     }
 
-    const origin = window.location.origin;
-    const fname = item.filename || "CuraTech-Pharmacy.url";
-    // Build clean launcher content client-side or via backend endpoint so it never 404s
-    try {
-      if (item.downloadUrl) {
-        const res = await fetch(item.downloadUrl);
-        if (res.ok && !res.headers.get("content-type")?.includes("text/html")) {
-          const blob = await res.blob();
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = fname;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          window.setTimeout(() => URL.revokeObjectURL(url), 3000);
-          flashToast(`Downloaded ${fname}`, "ok");
-          log("DESKTOP_PORTAL_DOWNLOAD", fname);
-          return;
-        }
-      }
-    } catch {
-      // Fallback to deterministic local generation below
-    }
-
-    let content = `[InternetShortcut]\nURL=${origin}\n`;
-    if (fname.endsWith(".webloc")) {
-      content = `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">\n<dict>\n\t<key>URL</key>\n\t<string>${origin}</string>\n</dict>\n</plist>\n`;
-    } else if (fname.endsWith(".desktop")) {
-      content = `[Desktop Entry]\nVersion=1.0\nType=Application\nName=CuraTech Pharmacy ERP\nExec=xdg-open ${origin}\nTerminal=false\nCategories=Office;MedicalSoftware;\n`;
-    }
-    const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = fname;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 3000);
-    flashToast(`Downloaded ${fname}`, "ok");
-    log("DESKTOP_PORTAL_DOWNLOAD", fname);
+    const targetUrl = item.downloadUrl || GITHUB_RELEASES_URL;
+    window.open(targetUrl, "_blank", "noopener,noreferrer");
+    flashToast(item.ready ? `Downloading ${item.filename}` : `Opening GitHub Releases for ${item.platform}`, "ok");
+    log("DESKTOP_PORTAL_DOWNLOAD", item.filename || item.id);
   };
 
   // ── 4. GST Filing Utility State & Sync ──────────────────────────────────
@@ -881,22 +922,22 @@ export const SupportUtilities: React.FC = () => {
               </div>
             </div>
 
-            {/* 3. Desktop Application Download Portal */}
+            {/* 3. Desktop & Mobile Application Download Portal */}
             <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-800/40 p-4 flex flex-col justify-between gap-3 hover:border-sky-300 dark:hover:border-sky-700 transition-colors">
               <div className="flex items-start gap-3">
                 <div className="w-10 h-10 rounded-xl bg-indigo-50 dark:bg-indigo-900/40 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0 border border-indigo-100 dark:border-indigo-800">
                   <MonitorDown className="w-5 h-5" />
                 </div>
                 <div className="min-w-0">
-                  <div className="font-semibold text-sm text-slate-800 dark:text-slate-100">Desktop Application Portal</div>
+                  <div className="font-semibold text-sm text-slate-800 dark:text-slate-100">Native Apps & Web Portal</div>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
-                    Deploy CuraTech on Windows, macOS, or Linux workstations for fast counter billing and standalone window launch.
+                    Download Electron desktop installers (.exe, .msi, .dmg, .deb, .rpm), Android APK, or open the Vercel web portal.
                   </p>
                 </div>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200/70 dark:border-slate-700/70">
                 <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                  v1.0.0 · Windows / macOS / PWA
+                  Win / Mac / Linux / Android / Vercel
                 </span>
                 <Button variant="secondary" size="sm" onClick={() => void openDesktopPortal()}>
                   Download Portal <ChevronRight className="w-3.5 h-3.5" />
@@ -1061,18 +1102,57 @@ export const SupportUtilities: React.FC = () => {
         </div>
       </Modal>
 
-      {/* ── MODAL 2: Desktop Application Download Portal ───────────────────── */}
-      <Modal open={desktopOpen} onClose={() => setDesktopOpen(false)} title="CuraTech Desktop Application Portal" size="md">
+      {/* ── MODAL 2: Native Desktop, Mobile & Vercel Portal ──────────────── */}
+      <Modal open={desktopOpen} onClose={() => setDesktopOpen(false)} title="CuraTech Native Apps & Vercel Portal" size="lg">
         <div className="space-y-4">
+          {/* Live Vercel Web Portal Access Banner */}
+          <div className="rounded-xl border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/20 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3 min-w-0">
+              <Globe className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <div className="text-xs font-bold uppercase tracking-wide text-emerald-800 dark:text-emerald-300">
+                  Live Vercel Web Portal
+                </div>
+                <a
+                  href={portalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-xs sm:text-sm font-semibold text-sky-700 dark:text-sky-300 hover:underline break-all"
+                >
+                  {portalUrl}
+                </a>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  navigator.clipboard?.writeText(portalUrl);
+                  flashToast("Vercel link copied", "ok");
+                }}
+              >
+                <Copy className="w-3.5 h-3.5" /> Copy Link
+              </Button>
+              <Button
+                size="sm"
+                variant="success"
+                onClick={() => window.open(portalUrl, "_blank", "noopener,noreferrer")}
+              >
+                Open <ExternalLink className="w-3.5 h-3.5" />
+              </Button>
+            </div>
+          </div>
+
           <div className="rounded-xl border border-sky-200 dark:border-sky-800 bg-sky-50/60 dark:bg-sky-950/20 p-3.5 flex items-start gap-3">
             <Laptop className="w-5 h-5 text-sky-600 dark:text-sky-400 shrink-0 mt-0.5" />
             <div className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-              Deploy <b>CuraTech Pharmacy ERP</b> on counter computers for dedicated window mode, instant thermal/A4 invoice printing, and real-time Firebase synchronization.
+              Desktop installers wrap your hosted Vercel portal in an isolated <b>Electron</b> window with native taskbar icon and system tray support. Mobile Android packages compile natively via <b>Capacitor</b> while sharing the same backend.
             </div>
           </div>
 
           {desktopLoading ? (
-            <div className="py-8 text-center text-sm text-slate-500">Loading workstation packages...</div>
+            <div className="py-8 text-center text-sm text-slate-500">Checking native installer packages...</div>
           ) : (
             <div className="space-y-2.5">
               {desktopReleases.map((rel) => (
@@ -1095,7 +1175,13 @@ export const SupportUtilities: React.FC = () => {
                     className="shrink-0"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    {rel.actionType === "pwa" ? (installPrompt ? "Install App" : "Install Guide") : "Download"}
+                    {rel.actionType === "pwa"
+                      ? installPrompt
+                        ? "Install App"
+                        : "Web / iOS Guide"
+                      : rel.ready
+                      ? "Download"
+                      : "CI Releases"}
                   </Button>
                 </div>
               ))}
@@ -1104,11 +1190,15 @@ export const SupportUtilities: React.FC = () => {
 
           <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/40 p-3.5 space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
             <div className="font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600" /> Quick Browser App Install (Windows / macOS)
+              <Smartphone className="w-4 h-4 text-sky-600" /> iOS Responsive Web App & Browser Install
             </div>
             <p>
-              In <b>Google Chrome / Edge</b>, click the install icon in the right side of the address bar (or Menu &rarr; Cast, Save, and Share &rarr; Install CuraTech). In <b>Safari (macOS)</b>, click File &rarr; Add to Dock.
+              <b>iPhone / iPad (Safari):</b> Open <b>{portalUrl}</b> in Safari, tap Share &rarr; <b>Add to Home Screen</b> for full-screen safe-area responsive view. <b>Chrome / Edge Desktop:</b> Click the Install icon in the address bar.
             </p>
+            <div className="pt-1 flex items-center gap-1.5 text-[11px] text-slate-500">
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+              Automated builds (.exe, .msi, .dmg, .deb, .rpm, .apk) run via GitHub Actions on release tags.
+            </div>
           </div>
         </div>
       </Modal>

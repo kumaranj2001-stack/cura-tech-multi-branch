@@ -395,7 +395,7 @@ Correctly map all column headers and data fields for:
             headers: {
               Authorization: `Bearer ${effectiveKey}`,
               "Content-Type": "application/json",
-              "HTTP-Referer": "https://curatechpharma.local",
+              "HTTP-Referer": process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "https://cura-tech-multi-branch.vercel.app",
               "X-Title": "CuraTech Pharma GRN Intelligent Parser",
             },
             body: JSON.stringify({

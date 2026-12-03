@@ -288,7 +288,7 @@ Output STRICTLY valid JSON:
       headers: {
         Authorization: `Bearer ${apiKey}`,
         "Content-Type": "application/json",
-        "HTTP-Referer": "https://curatechpharma.local",
+        "HTTP-Referer": typeof window !== "undefined" ? window.location.origin : "https://cura-tech-multi-branch.vercel.app",
         "X-Title": "CuraTech Pharma GRN Parser",
       },
       body: JSON.stringify({

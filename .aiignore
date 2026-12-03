@@ -1,0 +1,10 @@
+node_modules/
+dist/
+dist-ssr/
+release/
+android/
+.git/
+package-lock.json
+public/app-icon-512.png
+public/icon-*.png
+build/icon.png

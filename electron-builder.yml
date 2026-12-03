@@ -1,0 +1,54 @@
+appId: com.curatech.pharmacy
+productName: CuraTech Pharmacy
+copyright: Copyright © 2026 CuraTech Pharmacy ERP
+directories:
+  output: release
+  buildResources: build
+files:
+  - electron/**/*
+  - dist/**/*
+  - build/icon.png
+  - package.json
+asar: true
+win:
+  icon: build/icon.png
+  artifactName: CuraTech-Pharmacy-Setup-${version}.${ext}
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: msi
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: CuraTech Pharmacy
+msi:
+  oneClick: false
+  perMachine: true
+mac:
+  icon: build/icon.png
+  category: public.app-category.medical
+  artifactName: CuraTech-Pharmacy-${version}-${arch}.${ext}
+  target:
+    - target: dmg
+      arch:
+        - x64
+        - arm64
+linux:
+  icon: build/icon.png
+  category: Office
+  maintainer: support@curatechpharma.com
+  synopsis: CuraTech Pharmacy Management System
+  description: Complete pharmacy ERP for billing, inventory, GRN, multi-branch operations, and GST compliance.
+  artifactName: CuraTech-Pharmacy-${version}-${arch}.${ext}
+  target:
+    - target: deb
+      arch:
+        - x64
+    - target: rpm
+      arch:
+        - x64

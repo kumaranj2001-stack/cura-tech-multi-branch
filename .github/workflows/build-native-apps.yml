@@ -1,0 +1,157 @@
+name: Build Native Desktop & Android Installers
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      vercel_url:
+        description: "Vercel Web Portal URL wrapped by Electron & Capacitor"
+        required: false
+        default: "https://cura-tech-multi-branch.vercel.app"
+      release_tag:
+        description: "Optional GitHub Release tag (e.g. v1.0.0) to publish installers"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    name: Desktop (${{ matrix.os_label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            os_label: Windows (.exe + .msi)
+            platform_args: "--win nsis msi"
+            install_rpm: false
+          - os: macos-latest
+            os_label: macOS (.dmg)
+            platform_args: "--mac dmg"
+            install_rpm: false
+          - os: ubuntu-latest
+            os_label: Linux (.deb + .rpm)
+            platform_args: "--linux deb rpm"
+            install_rpm: true
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Install Linux RPM packaging dependency
+        if: matrix.install_rpm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm
+
+      - name: Install project dependencies & Electron builder
+        run: |
+          npm ci || npm install
+          npm install --no-save electron electron-builder
+
+      - name: Configure Vercel Portal URL in electron/config.json
+        env:
+          TARGET_VERCEL_URL: ${{ github.event.inputs.vercel_url || vars.VERCEL_APP_URL || 'https://cura-tech-multi-branch.vercel.app' }}
+        run: |
+          node -e "const fs=require('fs'); const p='electron/config.json'; const c=JSON.parse(fs.readFileSync(p,'utf8')); c.vercelUrl=process.env.TARGET_VERCEL_URL; fs.writeFileSync(p, JSON.stringify(c, null, 2));"
+
+      - name: Build web bundle (dist)
+        run: npm run build
+
+      - name: Package native installers
+        run: npx electron-builder ${{ matrix.platform_args }} --config electron-builder.yml --publish never
+
+      - name: Upload desktop installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: curatech-desktop-${{ matrix.os }}
+          path: |
+            release/*.exe
+            release/*.msi
+            release/*.dmg
+            release/*.deb
+            release/*.rpm
+          if-no-files-found: error
+
+  build-android:
+    name: Android (.apk via Capacitor)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: "temurin"
+          java-version: "21"
+
+      - name: Install web dependencies & Capacitor Android
+        run: |
+          npm ci || npm install
+          npm install --no-save @capacitor/core @capacitor/cli @capacitor/android
+
+      - name: Build web assets (dist)
+        run: npm run build
+
+      - name: Initialize & sync Capacitor Android project
+        env:
+          CURATECH_APP_URL: ${{ github.event.inputs.vercel_url || vars.VERCEL_APP_URL || 'https://cura-tech-multi-branch.vercel.app' }}
+        run: |
+          if [ ! -d "android" ]; then npx cap add android; fi
+          npx cap sync android
+          mkdir -p android/app/src/main/res/drawable
+          cp build/icon.png android/app/src/main/res/drawable/splash.png || true
+
+      - name: Build Android APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          mkdir -p ../release
+          cp app/build/outputs/apk/debug/app-debug.apk ../release/CuraTech-Pharmacy-v1.0.0.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: curatech-android-apk
+          path: release/*.apk
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-desktop, build-android]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-releases
+          merge-multiple: true
+
+      - name: Publish installers to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
+          name: CuraTech Pharmacy ${{ github.event.inputs.release_tag || github.ref_name }}
+          files: all-releases/*
+          generate_release_notes: true
