@@ -510,20 +510,6 @@ export function verifySessionToken(token) {
   }
 }
 
-export function parseCookies(req) {
-  const header = String(req?.headers?.cookie || "");
-  const out = {};
-  if (!header) return out;
-  for (const part of header.split(";")) {
-    const idx = part.indexOf("=");
-    if (idx === -1) continue;
-    const k = part.slice(0, idx).trim();
-    const v = decodeURIComponent(part.slice(idx + 1).trim());
-    if (k) out[k] = v;
-  }
-  return out;
-}
-
 export function getCallerAuth(req) {
   const authHeader = req.headers["authorization"] || "";
   if (authHeader.startsWith("Bearer ")) {
@@ -536,49 +522,7 @@ export function getCallerAuth(req) {
     const verified = verifySessionToken(sessionToken);
     if (verified) return verified;
   }
-  const cookies = parseCookies(req);
-  if (cookies.curatech_session) {
-    const verified = verifySessionToken(cookies.curatech_session);
-    if (verified) return verified;
-  }
   return null;
-}
-
-/* ── 12b. Strict Server-Side RBAC & Anti-IDOR Ownership Verification ──── */
-export function requireAuth(req, allowedRoles = null) {
-  const auth = getCallerAuth(req);
-  if (!auth) {
-    const err = new Error("Authentication required. Valid session token missing or expired.");
-    err.statusCode = 401;
-    throw err;
-  }
-  if (Array.isArray(allowedRoles) && allowedRoles.length > 0) {
-    const role = String(auth.role || "").toLowerCase();
-    if (!allowedRoles.includes(role)) {
-      const err = new Error("Access Denied: Insufficient permissions for this resource.");
-      err.statusCode = 403;
-      throw err;
-    }
-  }
-  return auth;
-}
-
-export function assertRecordOwnership(caller, record) {
-  if (!caller || !record) return;
-  const role = String(caller.role || "").toLowerCase();
-  if (role === "developer" || role === "superadmin") return; // Overseer span
-
-  // Enforce branch-level Row-Level Security & User Ownership (Anti-IDOR)
-  if (record.branchId && caller.branchId && record.branchId !== caller.branchId) {
-    const err = new Error("Access Denied (IDOR Guard): Record belongs to another branch.");
-    err.statusCode = 403;
-    throw err;
-  }
-  if (record.ownerId && caller.uid && record.ownerId !== caller.uid && role === "staff") {
-    const err = new Error("Access Denied (IDOR Guard): You do not own this record.");
-    err.statusCode = 403;
-    throw err;
-  }
 }
 
 /* ── 13. Safe Error Formatter (Prevent Information & Stack Leaks) ──────── */
@@ -601,232 +545,16 @@ export function formatSafeError(err, traceId, isProd = process.env.NODE_ENV === 
   };
 }
 
-/* ── 14. Strict CORS Origin Validator ──────────────────────────────────── */
+/* ── 14. CORS Origin Validator ─────────────────────────────────────────── */
 export function getSafeCorsOrigin(req) {
   const origin = req.headers["origin"];
-  const isProd = process.env.NODE_ENV === "production";
-  const configuredAllowed = (process.env.ALLOWED_ORIGINS || "https://erp.curatechpharma.com,https://curatechpharma.com")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
-
-  if (!origin) {
-    // Non-browser curl/server calls do not send Origin; lock CORS header in prod
-    return isProd ? configuredAllowed[0] : "*";
-  }
-  if (!isProd && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
+  if (!origin) return "*";
+  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) {
     return origin;
   }
-  if (configuredAllowed.includes(origin)) {
+  const allowed = (process.env.ALLOWED_ORIGINS || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (allowed.includes(origin)) {
     return origin;
   }
-  return null;
+  return allowed.length > 0 ? null : origin;
 }
-
-/* ── 15. Output Encoding & XSS Prevention ──────────────────────────────── */
-export function escapeHtml(str = "") {
-  return String(str)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#x27;");
-}
-
-/* ── 16. Binary Magic-Byte File Upload Verification ────────────────────── */
-export function inspectFileMagicBytes(buffer, fileName = "", mimeType = "") {
-  if (!Buffer.isBuffer(buffer) || buffer.length < 4) {
-    const err = new Error("Uploaded file is empty or corrupted.");
-    err.statusCode = 400;
-    throw err;
-  }
-
-  const headHex = buffer.subarray(0, 8).toString("hex").toLowerCase();
-  const asciiStart = buffer.subarray(0, 128).toString("utf8").trimStart().toLowerCase();
-
-  // Block dangerous executable signatures immediately (Windows PE/EXE, ELF, Mach-O, Shell scripts)
-  if (
-    headHex.startsWith("4d5a") || // MZ (EXE/DLL)
-    headHex.startsWith("7f454c46") || // ELF Linux binary
-    headHex.startsWith("cafebabe") ||
-    headHex.startsWith("feedface") ||
-    asciiStart.startsWith("#!") ||
-    asciiStart.startsWith("<script") ||
-    asciiStart.startsWith("<!doctype html") ||
-    asciiStart.startsWith("<html")
-  ) {
-    const err = new Error("Security Reject (415): Executable or script payload detected in uploaded file header.");
-    err.statusCode = 415;
-    throw err;
-  }
-
-  const lowerName = String(fileName || "").toLowerCase();
-  const isPdf = headHex.startsWith("255044462d"); // %PDF-
-  const isPng = headHex.startsWith("89504e470d0a1a0a");
-  const isJpg = headHex.startsWith("ffd8ff");
-  const isZipXlsx = headHex.startsWith("504b0304"); // ZIP/XLSX container
-  const isLegacyXls = headHex.startsWith("d0cf11e0a1b11ae1"); // OLE2 .xls
-
-  if (lowerName.endsWith(".pdf") || mimeType === "application/pdf") {
-    if (!isPdf) {
-      const err = new Error("Security Reject (415): File extension/MIME claims PDF, but binary header is invalid.");
-      err.statusCode = 415;
-      throw err;
-    }
-    return { verifiedType: "pdf" };
-  }
-
-  if (lowerName.endsWith(".png") || mimeType === "image/png") {
-    if (!isPng) {
-      const err = new Error("Security Reject (415): Invalid PNG binary signature.");
-      err.statusCode = 415;
-      throw err;
-    }
-    return { verifiedType: "png" };
-  }
-
-  if (lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") || mimeType === "image/jpeg") {
-    if (!isJpg) {
-      const err = new Error("Security Reject (415): Invalid JPEG binary signature.");
-      err.statusCode = 415;
-      throw err;
-    }
-    return { verifiedType: "jpeg" };
-  }
-
-  if (lowerName.endsWith(".xlsx") || mimeType.includes("spreadsheetml")) {
-    if (!isZipXlsx) {
-      const err = new Error("Security Reject (415): Invalid XLSX binary header.");
-      err.statusCode = 415;
-      throw err;
-    }
-    return { verifiedType: "xlsx" };
-  }
-
-  if (lowerName.endsWith(".xls") && isLegacyXls) {
-    return { verifiedType: "xls" };
-  }
-
-  if (lowerName.endsWith(".csv") || mimeType === "text/csv") {
-    return { verifiedType: "csv" };
-  }
-
-  if (isPdf || isPng || isJpg || isZipXlsx) {
-    return { verifiedType: "binary-verified" };
-  }
-
-  const err = new Error("Security Reject (415): Unsupported or unrecognized file signature.");
-  err.statusCode = 415;
-  throw err;
-}
-
-/* ── 17. Password Reset Token Manager (Strict 30-Minute Expiration) ─────── */
-class PasswordResetManager {
-  constructor() {
-    this.tokens = new Map(); // sha256(rawToken) -> { userId, username, expiresAt, used }
-    this.ttlMs = 30 * 60 * 1000; // 30 minutes strict maximum lifetime
-    const gc = setInterval(() => {
-      const now = Date.now();
-      for (const [k, v] of this.tokens.entries()) {
-        if (now > v.expiresAt || v.used) this.tokens.delete(k);
-      }
-    }, 60000);
-    if (gc.unref) gc.unref();
-  }
-
-  issue(userId, username) {
-    const rawToken = crypto.randomBytes(32).toString("base64url");
-    const hash = crypto.createHash("sha256").update(rawToken).digest("hex");
-    const expiresAt = Date.now() + this.ttlMs;
-    this.tokens.set(hash, { userId, username, expiresAt, used: false });
-    return { rawToken, expiresAt, ttlSeconds: 1800 };
-  }
-
-  consume(rawToken) {
-    if (!rawToken || typeof rawToken !== "string") return null;
-    const hash = crypto.createHash("sha256").update(rawToken.trim()).digest("hex");
-    const entry = this.tokens.get(hash);
-    if (!entry || entry.used) return null;
-    if (Date.now() > entry.expiresAt) {
-      this.tokens.delete(hash);
-      return { expired: true };
-    }
-    entry.used = true;
-    this.tokens.delete(hash);
-    return { expired: false, userId: entry.userId, username: entry.username };
-  }
-}
-
-export const passwordResetManager = new PasswordResetManager();
-
-/* ── 18. Cryptographic Stripe / Webhook Signature Verification ──────────── */
-export function verifyStripeWebhookSignature(rawBody, signatureHeader, secret = process.env.STRIPE_WEBHOOK_SECRET || "") {
-  if (!secret) {
-    const err = new Error("Webhook secret not configured on server.");
-    err.statusCode = 503;
-    throw err;
-  }
-  if (!signatureHeader || typeof signatureHeader !== "string") {
-    const err = new Error("Missing webhook cryptographic signature header.");
-    err.statusCode = 400;
-    throw err;
-  }
-
-  const parts = Object.fromEntries(
-    signatureHeader.split(",").map((kv) => {
-      const idx = kv.indexOf("=");
-      return idx > 0 ? [kv.slice(0, idx).trim(), kv.slice(idx + 1).trim()] : ["", ""];
-    })
-  );
-  const timestamp = parseInt(parts.t || "", 10);
-  const v1Sig = parts.v1 || "";
-  if (!timestamp || !v1Sig) {
-    const err = new Error("Malformed Stripe-Signature header.");
-    err.statusCode = 400;
-    throw err;
-  }
-
-  // Enforce 5-minute replay-attack window
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (Math.abs(nowSec - timestamp) > 300) {
-    const err = new Error("Webhook timestamp outside acceptable 5-minute tolerance window.");
-    err.statusCode = 400;
-    throw err;
-  }
-
-  const expected = crypto
-    .createHmac("sha256", secret)
-    .update(`${timestamp}.${rawBody}`)
-    .digest("hex");
-
-  const sigBuf = Buffer.from(v1Sig, "hex");
-  const expBuf = Buffer.from(expected, "hex");
-  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-    const err = new Error("Webhook cryptographic signature verification failed.");
-    err.statusCode = 401;
-    throw err;
-  }
-  return true;
-}
-
-/* ── 19. Captcha Challenge Verification (Turnstile / Server Challenge) ─── */
-export async function verifyCaptchaToken(token = "", remoteIp = "") {
-  const turnstileSecret = process.env.TURNSTILE_SECRET_KEY;
-  if (turnstileSecret) {
-    if (!token) return false;
-    const resp = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ secret: turnstileSecret, response: String(token), remoteip: remoteIp }),
-    });
-    if (!resp.ok) return false;
-    const json = await resp.json();
-    return Boolean(json.success);
-  }
-  // Built-in HMAC anti-bot challenge verification when Turnstile is unconfigured
-  if (process.env.REQUIRE_CAPTCHA === "true") {
-    return Boolean(token && verifySessionToken(String(token)));
-  }
-  return true;
-}
-

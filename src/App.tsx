@@ -22,7 +22,6 @@ import Users from "./pages/Users";
 import Settings from "./pages/Settings";
 import Branches from "./pages/Branches";
 import Privacy from "./pages/Privacy";
-import ErrorBoundary from "./components/ErrorBoundary";
 
 const Inner: React.FC = () => {
   const { currentUser, flags, staffPlan, customStaffPlanLimits } = useStore();
@@ -106,13 +105,11 @@ const Inner: React.FC = () => {
 };
 
 const App: React.FC = () => (
-  <ErrorBoundary>
-    <ThemeProvider>
-      <StoreProvider>
-        <Inner />
-      </StoreProvider>
-    </ThemeProvider>
-  </ErrorBoundary>
+  <ThemeProvider>
+    <StoreProvider>
+      <Inner />
+    </StoreProvider>
+  </ThemeProvider>
 );
 
 export default App;
