@@ -892,9 +892,7 @@ const Billing: React.FC = () => {
                   {selectedPatient.prescriptionUrl.startsWith("data:image") ? (
                     <img
                       src={selectedPatient.prescriptionUrl}
-                      alt="Patient uploaded medical prescription preview"
-                      loading="lazy"
-                      decoding="async"
+                      alt="Prescription"
                       className="max-h-36 rounded-lg cursor-pointer hover:opacity-90 transition"
                       onClick={() => openRx(selectedPatient)}
                     />

@@ -8,9 +8,12 @@ import { viteSingleFile } from "vite-plugin-singlefile";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-function createApiMiddleware() {
-  return async (req: any, res: any, next: any) => {
-    const url = new URL(req.url || "", "http://localhost");
+function grnIntelligentParserPlugin(): Plugin {
+  return {
+    name: "vite-plugin-grn-intelligent-parser",
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        const url = new URL(req.url || "", "http://localhost");
 
         if ((url.pathname === "/api/health" || url.pathname === "/api/metrics") && req.method === "GET") {
           const os = await import("node:os");
@@ -970,32 +973,14 @@ function createApiMiddleware() {
         }
 
         next();
-  };
-}
-
-function grnIntelligentParserPlugin(): Plugin {
-  const middleware = createApiMiddleware();
-  return {
-    name: "vite-plugin-grn-intelligent-parser",
-    configureServer(server) {
-      server.middlewares.use(middleware);
-    },
-    configurePreviewServer(server) {
-      server.middlewares.use(middleware);
+      });
     },
   };
 }
-
-const useSingleFile = process.env.SINGLEFILE === "true";
 
 // https://vite.dev/config/
 export default defineConfig({
-  plugins: [
-    react(),
-    tailwindcss(),
-    ...(useSingleFile ? [viteSingleFile()] : []),
-    grnIntelligentParserPlugin(),
-  ],
+  plugins: [react(), tailwindcss(), viteSingleFile(), grnIntelligentParserPlugin()],
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "src"),
@@ -1004,32 +989,12 @@ export default defineConfig({
   build: {
     sourcemap: false,
     minify: "esbuild",
-    cssCodeSplit: !useSingleFile,
     target: "es2020",
     reportCompressedSize: true,
-    chunkSizeWarningLimit: 900,
     rollupOptions: {
-      output: useSingleFile
-        ? { manualChunks: undefined }
-        : {
-            manualChunks(id) {
-              if (id.includes("node_modules/react") || id.includes("node_modules/react-dom") || id.includes("node_modules/scheduler")) {
-                return "react-vendor";
-              }
-              if (id.includes("node_modules/firebase") || id.includes("node_modules/@firebase")) {
-                return "firebase-vendor";
-              }
-              if (id.includes("node_modules/recharts") || id.includes("node_modules/d3-")) {
-                return "charts-vendor";
-              }
-              if (id.includes("node_modules/jspdf") || id.includes("node_modules/pdfjs-dist")) {
-                return "pdf-vendor";
-              }
-              if (id.includes("node_modules/xlsx")) {
-                return "xlsx-vendor";
-              }
-            },
-          },
+      output: {
+        manualChunks: undefined,
+      },
     },
   },
 });

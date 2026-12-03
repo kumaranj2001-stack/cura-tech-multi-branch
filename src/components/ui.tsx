@@ -18,11 +18,11 @@ export const Button: React.FC<
   React.ButtonHTMLAttributes<HTMLButtonElement> & { variant?: "primary" | "secondary" | "danger" | "ghost" | "success"; size?: "sm" | "md" }
 > = ({ className, variant = "primary", size = "md", type = "button", ...p }) => {
   const v = {
-    primary: "bg-sky-700 hover:bg-sky-800 text-white",
-    secondary: "bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-100 border border-slate-300 dark:border-slate-600",
-    danger: "bg-rose-700 hover:bg-rose-800 text-white",
-    success: "bg-emerald-700 hover:bg-emerald-800 text-white",
-    ghost: "bg-transparent hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200",
+    primary: "bg-sky-600 hover:bg-sky-700 text-white",
+    secondary: "bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600 text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-slate-600",
+    danger: "bg-rose-600 hover:bg-rose-700 text-white",
+    success: "bg-emerald-600 hover:bg-emerald-700 text-white",
+    ghost: "bg-transparent hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-300",
   }[variant];
   const s = size === "sm" ? "px-3 py-1.5 text-sm" : "px-4 py-2 text-sm";
   return (
