@@ -7,9 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "server": "node server/index.mjs",
-    "desktop:dev": "npx --yes @tauri-apps/cli@^2 dev",
-    "desktop:build": "npx --yes @tauri-apps/cli@^2 build"
+    "server": "node server/index.mjs"
   },
   "dependencies": {
     "clsx": "2.1.1",

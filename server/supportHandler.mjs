@@ -96,12 +96,12 @@ export const SUPPORT_KNOWLEDGE_BASE = [
   {
     id: "urgent-support",
     category: "Helpdesk & Desktop Client",
-    title: "Contacting Urgent WhatsApp Helpdesk or Installing Native Desktop App",
-    summary: "Escalate critical issues to +91 89407 12139 or install the native Tauri 2.0 desktop application (.exe / .dmg / .AppImage).",
-    keywords: ["whatsapp", "help", "support", "contact", "phone", "desktop", "install", "app", "download", "tauri", "exe", "dmg", "print", "tray", "error", "bug"],
+    title: "Contacting Urgent WhatsApp Helpdesk or Installing Desktop App",
+    summary: "Escalate critical issues to +91 89407 12139 or deploy the CuraTech Desktop launcher.",
+    keywords: ["whatsapp", "help", "support", "contact", "phone", "desktop", "install", "app", "download", "offline", "sync", "error", "bug"],
     steps: [
       "For urgent troubleshooting, click 'WhatsApp Helpdesk' in Settings -> Support & Operational Utilities to message +91 89407 12139 directly with your store context pre-filled.",
-      "To install CuraTech as a true native desktop program (with taskbar/dock icon, System Tray, silent OS printing, and auto-updates), open 'Desktop Application Portal' and download the Windows (.exe), macOS (.dmg), or Linux (.AppImage) installer."
+      "To install CuraTech as a standalone desktop window, open 'Desktop App Portal' and choose Install PWA App or download the Windows (.url) / macOS (.webloc) launcher."
     ],
   },
 ];
@@ -176,71 +176,51 @@ export function queryKnowledgeBase(rawQuery = "") {
   };
 }
 
-export function getDesktopReleases(originUrl = "https://erp.curatechpharma.com") {
-  const cleanOrigin = String(originUrl || "https://erp.curatechpharma.com").replace(/\/+$/, "");
-  const version = "1.0.0";
-  const releasesBase = String(
-    process.env.TAURI_RELEASES_BASE_URL || "https://github.com/curatech/cura-tech-multi-branch/releases/latest/download"
-  ).replace(/\/+$/, "");
-  const releasePageUrl = String(
-    process.env.TAURI_RELEASES_PAGE_URL || "https://github.com/curatech/cura-tech-multi-branch/releases/latest"
-  );
-
+export function getDesktopReleases(originUrl = "http://localhost:5173") {
+  const cleanOrigin = String(originUrl || "http://localhost:5173").replace(/\/+$/, "");
   return {
     appName: "CuraTech Pharmacy Desktop",
-    framework: "Tauri 2.0 (Native WebView + Auto-Updater)",
-    version,
-    updatedAt: "2026-12-03",
+    version: "1.0.0",
+    updatedAt: "2026-12-02",
     appUrl: cleanOrigin,
-    releasePageUrl,
-    features: [
-      "Standalone OS WebView window without browser URL bar or extensions",
-      "System Tray integration, taskbar/dock icon, and single-instance lock",
-      "Native OS print spooling for rapid counter thermal & A4 invoices",
-      "Automatic over-the-air updates signed via Tauri Updater plugin",
-    ],
     releases: [
       {
-        id: "windows-tauri-exe",
-        platform: "Windows 10 / 11 (Native .exe Installer)",
-        badge: "Tauri 2.0 · Windows",
-        size: "~9 MB (NSIS Setup)",
-        filename: `CuraTech.Pharmacy_${version}_x64-setup.exe`,
-        downloadUrl: `${releasesBase}/CuraTech.Pharmacy_${version}_x64-setup.exe`,
-        releasePageUrl,
-        description: "Installable Windows application with native System Tray, silent billing print spooler, single-instance lock, and automatic updates.",
-        actionType: "installer",
-        recommended: true,
-      },
-      {
-        id: "macos-tauri-dmg",
-        platform: "macOS 11+ (Universal .dmg)",
-        badge: "Tauri 2.0 · macOS",
-        size: "~12 MB (Apple Silicon + Intel)",
-        filename: `CuraTech.Pharmacy_${version}_universal.dmg`,
-        downloadUrl: `${releasesBase}/CuraTech.Pharmacy_${version}_universal.dmg`,
-        releasePageUrl,
-        description: "Universal macOS disk image for M-series & Intel Macs with Applications Dock integration and background tray menu.",
-        actionType: "installer",
-      },
-      {
-        id: "linux-tauri-appimage",
-        platform: "Linux Desktop (.AppImage / .deb)",
-        badge: "Tauri 2.0 · Linux",
-        size: "~11 MB (x86_64 AppImage)",
-        filename: `CuraTech.Pharmacy_${version}_amd64.AppImage`,
-        downloadUrl: `${releasesBase}/CuraTech.Pharmacy_${version}_amd64.AppImage`,
-        releasePageUrl,
-        description: "Self-contained Linux executable built via GitHub Actions for Ubuntu, Fedora, and Debian counter terminals.",
-        actionType: "installer",
-      },
-      {
-        id: "pwa-browser-fallback",
-        platform: "Browser Window Fallback (Chrome / Edge / Safari)",
-        badge: "Instant Web App",
-        size: "Zero Download",
-        description: "Fallback standalone browser window for locked-down workstations where OS installers cannot be run.",
+        id: "pwa-browser",
+        platform: "Chrome / Edge / Safari (Recommended)",
+        badge: "Instant Install",
+        size: "< 5 MB (Single-File Sync)",
+        description: "Install CuraTech directly as a standalone desktop window with native taskbar icon, full-screen workspace, and automatic cloud updates.",
         actionType: "pwa",
+      },
+      {
+        id: "windows-launcher",
+        platform: "Windows 10 / 11 (.url Shortcut)",
+        badge: "Windows",
+        size: "1 KB",
+        filename: "CuraTech-Pharmacy.url",
+        downloadUrl: `/api/support/desktop-launcher?platform=windows&origin=${encodeURIComponent(cleanOrigin)}`,
+        description: "Lightweight Windows Desktop launcher that opens CuraTech Pharmacy ERP straight from your Desktop or Start Menu.",
+        actionType: "download",
+      },
+      {
+        id: "macos-launcher",
+        platform: "macOS (.webloc Launcher)",
+        badge: "macOS",
+        size: "1 KB",
+        filename: "CuraTech-Pharmacy.webloc",
+        downloadUrl: `/api/support/desktop-launcher?platform=macos&origin=${encodeURIComponent(cleanOrigin)}`,
+        description: "Native macOS internet location launcher for quick Dock or Applications folder placement.",
+        actionType: "download",
+      },
+      {
+        id: "linux-launcher",
+        platform: "Linux Desktop (.desktop Entry)",
+        badge: "Linux",
+        size: "1 KB",
+        filename: "curatech-pharmacy.desktop",
+        downloadUrl: `/api/support/desktop-launcher?platform=linux&origin=${encodeURIComponent(cleanOrigin)}`,
+        description: "Freedesktop application shortcut for Ubuntu, Fedora, and Debian pharmacy workstations.",
+        actionType: "download",
       },
     ],
   };

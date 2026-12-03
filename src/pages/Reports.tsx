@@ -3,7 +3,6 @@ import { useStore } from "../store/store";
 import { Card, CardBody, Button, Th, Td, Select, Input, Badge } from "../components/ui";
 import { FileDown } from "lucide-react";
 import { fmtCurrency, fmtDate, fmtDateTime, fmtTime, downloadPDF, isExpired, daysToExpiry } from "../utils/helpers";
-import { nativeSilentPrint } from "../utils/desktopBridge";
 import logoUrl from "../assets/logo.png";
 
 type ReportType = "daily" | "monthly" | "purchases" | "stock" | "expiry" | "pl" | "tax" | "user" | "userSales";
@@ -247,9 +246,7 @@ const Reports: React.FC = () => {
     });
   };
 
-  const printReport = () => {
-    void nativeSilentPrint();
-  };
+  const printReport = () => window.print();
 
   return (
     <div className="space-y-4">

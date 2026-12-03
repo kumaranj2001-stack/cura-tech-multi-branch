@@ -3,7 +3,6 @@ import type { Invoice } from "../store/types";
 import { useStore } from "../store/store";
 import { Button } from "./ui";
 import { fmtCurrency, fmtDateTime, htmlToPdfBlob, flashToast } from "../utils/helpers";
-import { nativeSilentPrint } from "../utils/desktopBridge";
 import { Printer, FileDown, MessageCircle, X } from "lucide-react";
 import logoUrl from "../assets/logo.png";
 
@@ -20,13 +19,7 @@ const InvoicePrint: React.FC<{ invoice: Invoice; onClose: () => void }> = ({ inv
   const [busy, setBusy] = useState<"pdf" | "wa" | null>(null);
   const printRef = useRef<HTMLDivElement>(null);
 
-  const handlePrint = () => {
-    void nativeSilentPrint().then((res) => {
-      if (res.mode === "tauri") {
-        flashToast("Sent invoice to OS print spooler", "ok");
-      }
-    });
-  };
+  const handlePrint = () => window.print();
 
   /* The PDF is a faithful capture of this exact on-screen invoice */
   const buildPdf = () => {
