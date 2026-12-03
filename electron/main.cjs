@@ -5,16 +5,29 @@ const appConfig = require("./config.json");
 
 const APP_TITLE = "CuraTech Pharmacy Management System";
 const REMOTE_URL = (process.env.CURATECH_APP_URL || appConfig.vercelUrl || "https://cura-tech-multi-branch.vercel.app").replace(/\/+$/, "");
-const LOCAL_DIST_HTML = path.join(__dirname, "..", "dist", "index.html");
-const ICON_PATH = path.join(__dirname, "..", "build", "icon.png");
+
+function resolveAsset(...segments) {
+  const appBase = app.isPackaged ? app.getAppPath() : path.join(__dirname, "..");
+  return path.join(appBase, ...segments);
+}
+
+const LOCAL_DIST_HTML = resolveAsset("dist", "index.html");
+const ICON_PATH = resolveAsset("build", process.platform === "win32" ? "icon.ico" : "icon.png");
+const PNG_ICON_PATH = resolveAsset("build", "icon.png");
 const TRAY_ICON_PATH = path.join(__dirname, "tray.png");
 
 let mainWindow = null;
 let tray = null;
 let isQuitting = false;
 let usingOfflineFallback = false;
+let loadWatchdogTimer = null;
 
-// Ensure single desktop application instance
+// Prevent Linux SUID/GPU initialization crash when installed outside privileged root paths
+if (process.platform === "linux" && !process.env.ELECTRON_ENABLE_SANDBOX) {
+  app.commandLine.appendSwitch("no-sandbox");
+}
+
+// Single-instance application lock
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
@@ -22,7 +35,7 @@ if (!gotSingleInstanceLock) {
 }
 
 app.on("second-instance", () => {
-  if (mainWindow) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
@@ -30,14 +43,31 @@ app.on("second-instance", () => {
 });
 
 function getWindowIcon() {
-  if (fs.existsSync(ICON_PATH)) {
-    return nativeImage.createFromPath(ICON_PATH);
-  }
+  if (fs.existsSync(ICON_PATH)) return nativeImage.createFromPath(ICON_PATH);
+  if (fs.existsSync(PNG_ICON_PATH)) return nativeImage.createFromPath(PNG_ICON_PATH);
   return undefined;
 }
 
-function loadPrimaryOrFallback(win, forceLocal = false) {
+function clearWatchdog() {
+  if (loadWatchdogTimer) {
+    clearTimeout(loadWatchdogTimer);
+    loadWatchdogTimer = null;
+  }
+}
+
+function loadLocalFallback(win) {
+  clearWatchdog();
   if (!win || win.isDestroyed()) return;
+  if (fs.existsSync(LOCAL_DIST_HTML)) {
+    usingOfflineFallback = true;
+    win.loadFile(LOCAL_DIST_HTML).catch(() => {});
+  }
+}
+
+function loadPrimaryOrFallback(win, forceLocal = false) {
+  clearWatchdog();
+  if (!win || win.isDestroyed()) return;
+
   const isDev = Boolean(process.env.ELECTRON_DEV_URL);
   if (isDev) {
     usingOfflineFallback = false;
@@ -47,19 +77,20 @@ function loadPrimaryOrFallback(win, forceLocal = false) {
 
   if (!forceLocal && REMOTE_URL) {
     usingOfflineFallback = false;
-    win.loadURL(REMOTE_URL).catch(() => {
-      if (fs.existsSync(LOCAL_DIST_HTML) && !win.isDestroyed()) {
-        usingOfflineFallback = true;
-        win.loadFile(LOCAL_DIST_HTML);
+    // Watchdog: if remote DNS/TLS stalls beyond 10s without completing, fall back cleanly to bundled app
+    loadWatchdogTimer = setTimeout(() => {
+      if (!usingOfflineFallback && mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents.isLoadingMainFrame()) {
+        loadLocalFallback(mainWindow);
       }
+    }, 10000);
+
+    win.loadURL(REMOTE_URL).catch(() => {
+      loadLocalFallback(win);
     });
     return;
   }
 
-  if (fs.existsSync(LOCAL_DIST_HTML)) {
-    usingOfflineFallback = true;
-    win.loadFile(LOCAL_DIST_HTML);
-  }
+  loadLocalFallback(win);
 }
 
 function isAllowedInternalUrl(targetUrl) {
@@ -95,24 +126,31 @@ function createWindow() {
     },
   });
 
-  mainWindow.once("ready-to-show", () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
+  const revealWindow = () => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
       mainWindow.show();
     }
+  };
+
+  mainWindow.once("ready-to-show", revealWindow);
+  // Safety reveal guarantee so slow networks never leave the desktop process invisible
+  setTimeout(revealWindow, 2500);
+
+  mainWindow.webContents.on("did-finish-load", () => {
+    clearWatchdog();
+    revealWindow();
   });
 
-  // Handle network/DNS failures cleanly by falling back to bundled dist/index.html
+  // Handle network/DNS/TLS failures cleanly by falling back to bundled dist/index.html
   mainWindow.webContents.on("did-fail-load", (_event, errorCode, _errorDescription, validatedURL, isMainFrame) => {
     if (!isMainFrame || usingOfflineFallback) return;
-    // -3 is ERR_ABORTED (benign cancellation)
-    if (errorCode === -3) return;
-    if (validatedURL && !validatedURL.startsWith("file://") && fs.existsSync(LOCAL_DIST_HTML)) {
-      usingOfflineFallback = true;
-      mainWindow.loadFile(LOCAL_DIST_HTML);
+    if (errorCode === -3) return; // ERR_ABORTED
+    if (validatedURL && !validatedURL.startsWith("file://")) {
+      loadLocalFallback(mainWindow);
     }
   });
 
-  // Keep WhatsApp Helpdesk & external links opening cleanly in the OS browser/app
+  // Open WhatsApp Helpdesk & external links cleanly in OS default browser/app
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (isAllowedInternalUrl(url)) {
       return { action: "allow" };
@@ -128,7 +166,7 @@ function createWindow() {
     }
   });
 
-  // Minimize to System Tray on close unless explicitly quitting
+  // Minimize to System Tray on close unless quitting
   mainWindow.on("close", (event) => {
     if (!isQuitting && tray) {
       event.preventDefault();
@@ -137,6 +175,7 @@ function createWindow() {
   });
 
   mainWindow.on("closed", () => {
+    clearWatchdog();
     mainWindow = null;
   });
 
@@ -144,7 +183,7 @@ function createWindow() {
 }
 
 function createTray() {
-  const iconFile = fs.existsSync(TRAY_ICON_PATH) ? TRAY_ICON_PATH : ICON_PATH;
+  const iconFile = fs.existsSync(TRAY_ICON_PATH) ? TRAY_ICON_PATH : PNG_ICON_PATH;
   if (!fs.existsSync(iconFile)) return;
 
   const trayImg = nativeImage.createFromPath(iconFile).resize({ width: 16, height: 16 });
@@ -186,7 +225,7 @@ function createTray() {
           type: "info",
           title: "CuraTech Pharmacy Desktop",
           message: "CuraTech Pharmacy Management System",
-          detail: `Version: ${app.getVersion()}\nPortal: ${REMOTE_URL}`,
+          detail: `Version: ${app.getVersion()}\nArch: ${process.arch} (${process.platform})\nPortal: ${REMOTE_URL}`,
         });
       },
     },

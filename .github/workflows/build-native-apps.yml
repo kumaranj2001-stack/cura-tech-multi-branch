@@ -26,16 +26,19 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            os_label: Windows (.exe + .msi)
+            os_label: Windows x64/ARM64 (.exe + .msi)
             platform_args: "--win nsis msi"
+            platform_key: win
             install_rpm: false
           - os: macos-latest
-            os_label: macOS (.dmg)
+            os_label: macOS Intel/Apple Silicon (.dmg)
             platform_args: "--mac dmg"
+            platform_key: mac
             install_rpm: false
           - os: ubuntu-latest
-            os_label: Linux (.deb + .rpm)
+            os_label: Linux x64/ARM64 (.deb + .rpm)
             platform_args: "--linux deb rpm"
+            platform_key: linux
             install_rpm: true
     runs-on: ${{ matrix.os }}
 
@@ -49,11 +52,11 @@ jobs:
           node-version: "22"
           cache: "npm"
 
-      - name: Install Linux RPM packaging dependency
+      - name: Install Linux RPM & packaging dependencies
         if: matrix.install_rpm
         run: |
           sudo apt-get update
-          sudo apt-get install -y rpm
+          sudo apt-get install -y rpm fakeroot dpkg
 
       - name: Install project dependencies & Electron builder
         run: |
@@ -69,8 +72,32 @@ jobs:
       - name: Build web bundle (dist)
         run: npm run build
 
-      - name: Package native installers
-        run: npx electron-builder ${{ matrix.platform_args }} --config electron-builder.yml --publish never
+      - name: Package & Sign Windows Installers (.exe & .msi)
+        if: matrix.platform_key == 'win'
+        env:
+          CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
+        run: |
+          if [ -z "$CSC_LINK" ]; then echo "::notice::WIN_CSC_LINK not configured; building unsigned Windows installers. Add WIN_CSC_LINK and WIN_CSC_KEY_PASSWORD secrets for Authenticode signing."; fi
+          npx electron-builder ${{ matrix.platform_args }} --config electron-builder.yml --publish never
+        shell: bash
+
+      - name: Package & Sign macOS Disk Image (.dmg)
+        if: matrix.platform_key == 'mac'
+        env:
+          CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [ -z "$CSC_LINK" ]; then echo "::notice::MAC_CSC_LINK not configured; building ad-hoc signed macOS DMG. Add MAC_CSC_LINK, MAC_CSC_KEY_PASSWORD, APPLE_ID, APPLE_APP_SPECIFIC_PASSWORD, and APPLE_TEAM_ID for Gatekeeper notarization."; fi
+          npx electron-builder ${{ matrix.platform_args }} --config electron-builder.yml --publish never
+
+      - name: Package Linux Installers (.deb & .rpm)
+        if: matrix.platform_key == 'linux'
+        run: |
+          npx electron-builder ${{ matrix.platform_args }} --config electron-builder.yml --publish never
 
       - name: Upload desktop installer artifacts
         uses: actions/upload-artifact@v4
@@ -121,13 +148,29 @@ jobs:
           mkdir -p android/app/src/main/res/drawable
           cp build/icon.png android/app/src/main/res/drawable/splash.png || true
 
-      - name: Build Android APK
+      - name: Build & Sign Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
+          mkdir -p release
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug
-          mkdir -p ../release
-          cp app/build/outputs/apk/debug/app-debug.apk ../release/CuraTech-Pharmacy-v1.0.0.apk
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > release-keystore.jks
+            ./gradlew assembleRelease \
+              -Pandroid.injected.signing.store.file="$(pwd)/release-keystore.jks" \
+              -Pandroid.injected.signing.store.password="$ANDROID_KEYSTORE_PASSWORD" \
+              -Pandroid.injected.signing.key.alias="$ANDROID_KEY_ALIAS" \
+              -Pandroid.injected.signing.key.password="$ANDROID_KEY_PASSWORD"
+            cp app/build/outputs/apk/release/app-release.apk ../release/CuraTech-Pharmacy-v1.0.0.apk
+          else
+            echo "::notice::ANDROID_KEYSTORE_BASE64 not configured; building debug-signed APK."
+            ./gradlew assembleDebug
+            cp app/build/outputs/apk/debug/app-debug.apk ../release/CuraTech-Pharmacy-v1.0.0.apk
+          fi
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
@@ -137,7 +180,7 @@ jobs:
           if-no-files-found: error
 
   publish-release:
-    name: Publish GitHub Release
+    name: Verify Checksums & Publish GitHub Release
     needs: [build-desktop, build-android]
     if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
     runs-on: ubuntu-latest
@@ -147,6 +190,11 @@ jobs:
         with:
           path: all-releases
           merge-multiple: true
+
+      - name: Generate SHA-256 verification checksums
+        run: |
+          cd all-releases
+          sha256sum * > SHA256SUMS.txt
 
       - name: Publish installers to GitHub Release
         uses: softprops/action-gh-release@v2
