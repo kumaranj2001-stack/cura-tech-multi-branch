@@ -1,22 +1,20 @@
 /**
- * Security, Stability, Caching, Observability & Resilience Middleware Layer
+ * Security, Stability & Resilience Middleware Layer
  *
  * Implements:
- * 1. Differential Rate Limiting (Composite IP + Authenticated User ID)
- * 2. IP Redaction / Origin Anonymization (hide server & client IPs in telemetry)
- * 3. High-Speed Bounded Response Cache with prefix invalidation
- * 4. Distributed Tracing & Structured Log Stream + Automated Alerting
- * 5. Idempotent API Execution (Idempotency-Key caching)
- * 6. Circuit Breakers (OpenRouter AI, Firestore DB, Payment Verification)
- * 7. Input Sanitization (Prototype Pollution & Injection Prevention)
- * 8. Exponential Backoff with Full Jitter
- * 9. HTTP Response Compression (Gzip / Deflate)
+ * 1. Differential Rate Limiting (Token Bucket / Sliding Window)
+ * 2. Distributed Tracing & Request Tracking (X-Request-Id)
+ * 3. Idempotent API Execution (Idempotency-Key caching)
+ * 4. Circuit Breakers for Outbound Dependencies
+ * 5. Input Sanitization (Prototype Pollution & Injection Prevention)
+ * 6. Exponential Backoff with Full Jitter
+ * 7. HTTP Response Compression (Gzip / Deflate)
  */
 
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 
-/* ── 1. Distributed Tracing & IP Redaction ─────────────────────────────── */
+/* ── 1. Distributed Tracing & Request ID ───────────────────────────────── */
 export function getOrCreateTraceId(req) {
   const existing = req.headers["x-request-id"] || req.headers["x-trace-id"] || req.headers["traceparent"];
   if (existing && typeof existing === "string") {
@@ -25,17 +23,11 @@ export function getOrCreateTraceId(req) {
   return crypto.randomUUID();
 }
 
-export function maskIp(rawIp = "") {
-  const clean = String(rawIp || "").trim();
-  if (!clean) return "redacted";
-  // Deterministic 12-char hash prefix so traffic spikes can still be correlated without storing raw IPs
-  return "ip_" + crypto.createHash("sha256").update(clean).digest("hex").slice(0, 12);
-}
-
-/* ── 2. Differential Rate Limiter (IP + User Identity) ─────────────────── */
+/* ── 2. Differential Rate Limiter ───────────────────────────────────────── */
 class MemoryRateLimiter {
   constructor() {
-    this.buckets = new Map(); // subject:category -> { count, resetAt }
+    this.buckets = new Map(); // ip:category -> { count, resetAt }
+    // Periodic garbage collection every 60s
     this.gcTimer = setInterval(() => {
       const now = Date.now();
       for (const [k, v] of this.buckets.entries()) {
@@ -45,9 +37,9 @@ class MemoryRateLimiter {
     if (this.gcTimer.unref) this.gcTimer.unref();
   }
 
-  check(subject, category, limit, windowMs) {
+  check(ip, category, limit, windowMs) {
     const now = Date.now();
-    const key = `${subject}:${category}`;
+    const key = `${ip}:${category}`;
     let bucket = this.buckets.get(key);
 
     if (!bucket || now > bucket.resetAt) {
@@ -67,30 +59,28 @@ class MemoryRateLimiter {
 
 export const rateLimiter = new MemoryRateLimiter();
 
+// Rate limits per category
 export const RATE_LIMIT_TIERS = {
-  auth: { limit: 15, windowMs: 60 * 1000 },       // 15 req/min for auth/login (brute-force guard)
-  payment: { limit: 30, windowMs: 60 * 1000 },    // 30 req/min for payment verification
+  auth: { limit: 15, windowMs: 60 * 1000 },       // 15 req/min for auth/login
   write: { limit: 120, windowMs: 60 * 1000 },     // 120 req/min for mutations
   read: { limit: 600, windowMs: 60 * 1000 },      // 600 req/min for reads/searches
   system: { limit: 30, windowMs: 60 * 1000 },     // 30 req/min for purge/backup
 };
 
-export function enforceRateLimit(req, res, category = "read", userSubject = null) {
-  const rawIp =
+export function enforceRateLimit(req, res, category = "read") {
+  const ip =
     req.headers["x-forwarded-for"]?.split(",")[0]?.trim() ||
     req.socket?.remoteAddress ||
     "127.0.0.1";
-  const maskedSubject = userSubject ? `${maskIp(rawIp)}|u:${userSubject}` : maskIp(rawIp);
 
   const tier = RATE_LIMIT_TIERS[category] || RATE_LIMIT_TIERS.read;
-  const result = rateLimiter.check(maskedSubject, category, tier.limit, tier.windowMs);
+  const result = rateLimiter.check(ip, category, tier.limit, tier.windowMs);
 
   res.setHeader("X-RateLimit-Limit", tier.limit);
   res.setHeader("X-RateLimit-Remaining", result.remaining);
   res.setHeader("X-RateLimit-Reset", Math.ceil(result.resetInMs / 1000));
 
   if (!result.allowed) {
-    observability.recordAlert("RATE_LIMIT_EXCEEDED", `Throttled ${category} requests (${maskedSubject})`, "warn");
     res.writeHead(429, {
       "Content-Type": "application/json",
       "Retry-After": Math.ceil(result.resetInMs / 1000),
@@ -107,74 +97,10 @@ export function enforceRateLimit(req, res, category = "read", userSubject = null
   return true;
 }
 
-/* ── 3. Bounded Response Cache (Read Optimization) ─────────────────────── */
-class ResponseCache {
-  constructor(maxEntries = 300) {
-    this.store = new Map(); // key -> { statusCode, data, expiresAt }
-    this.maxEntries = maxEntries;
-    this.hits = 0;
-    this.misses = 0;
-    const gc = setInterval(() => {
-      const now = Date.now();
-      for (const [k, v] of this.store.entries()) {
-        if (now > v.expiresAt) this.store.delete(k);
-      }
-    }, 30000);
-    if (gc.unref) gc.unref();
-  }
-
-  get(key) {
-    const item = this.store.get(key);
-    if (!item) {
-      this.misses += 1;
-      return null;
-    }
-    if (Date.now() > item.expiresAt) {
-      this.store.delete(key);
-      this.misses += 1;
-      return null;
-    }
-    this.hits += 1;
-    // Refresh insertion order for LRU behavior
-    this.store.delete(key);
-    this.store.set(key, item);
-    return item;
-  }
-
-  set(key, statusCode, data, ttlMs = 15000) {
-    if (this.store.size >= this.maxEntries) {
-      const oldestKey = this.store.keys().next().value;
-      if (oldestKey) this.store.delete(oldestKey);
-    }
-    this.store.set(key, {
-      statusCode,
-      data,
-      expiresAt: Date.now() + ttlMs,
-    });
-  }
-
-  invalidatePrefix(prefix) {
-    for (const key of this.store.keys()) {
-      if (key.startsWith(prefix)) this.store.delete(key);
-    }
-  }
-
-  getStats() {
-    return {
-      entries: this.store.size,
-      maxEntries: this.maxEntries,
-      hits: this.hits,
-      misses: this.misses,
-    };
-  }
-}
-
-export const responseCache = new ResponseCache(300);
-
-/* ── 4. Idempotency Key Store ──────────────────────────────────────────── */
+/* ── 3. Idempotency Key Store ──────────────────────────────────────────── */
 class IdempotencyManager {
   constructor(ttlMs = 120000) {
-    this.cache = new Map();
+    this.cache = new Map(); // key -> { response, createdAt }
     this.ttlMs = ttlMs;
     const gc = setInterval(() => {
       const now = Date.now();
@@ -207,7 +133,7 @@ class IdempotencyManager {
 
 export const idempotencyManager = new IdempotencyManager();
 
-/* ── 5. Circuit Breakers for External & Internal Dependencies ───────────── */
+/* ── 4. Circuit Breaker for External Dependencies ─────────────────────── */
 export class CircuitBreaker {
   constructor(name, options = {}) {
     this.name = name;
@@ -244,11 +170,6 @@ export class CircuitBreaker {
       if (this.failures >= this.failureThreshold || this.state === "HALF_OPEN") {
         this.state = "OPEN";
         this.lastStateChange = Date.now();
-        observability.recordAlert(
-          "CIRCUIT_BREAKER_OPEN",
-          `CircuitBreaker [${this.name}] transitioned to OPEN after ${this.failures} failures`,
-          "critical"
-        );
       }
       throw err;
     }
@@ -269,110 +190,17 @@ export const openRouterCircuitBreaker = new CircuitBreaker("OpenRouter-AI", {
   resetTimeoutMs: 20000,
 });
 
-export const firestoreCircuitBreaker = new CircuitBreaker("Firestore-DB", {
-  failureThreshold: 5,
-  resetTimeoutMs: 15000,
-});
-
-export const paymentGatewayCircuitBreaker = new CircuitBreaker("Payment-Gateway", {
-  failureThreshold: 3,
-  resetTimeoutMs: 20000,
-});
-
-/* ── 6. Observability, Structured Logging & Automated Alerting ──────────── */
-class ObservabilityMonitor {
-  constructor() {
-    this.logs = [];
-    this.alerts = [];
-    this.maxLogs = 250;
-    this.maxAlerts = 100;
-    this.totalRequests = 0;
-    this.error5xxCount = 0;
-    this.slowQueryCount = 0;
-    this.recentLatencies = [];
-  }
-
-  recordRequest({ traceId, method, path, statusCode, durationMs, clientHash }) {
-    this.totalRequests += 1;
-    this.recentLatencies.push(durationMs);
-    if (this.recentLatencies.length > 200) this.recentLatencies.shift();
-
-    const isSlow = durationMs >= 250;
-    const is5xx = statusCode >= 500;
-    if (isSlow) this.slowQueryCount += 1;
-    if (is5xx) this.error5xxCount += 1;
-
-    const entry = {
-      timestamp: new Date().toISOString(),
-      traceId: String(traceId || "").slice(0, 12),
-      method,
-      path,
-      statusCode,
-      durationMs,
-      slow: isSlow,
-      clientHash,
-    };
-
-    this.logs.unshift(entry);
-    if (this.logs.length > this.maxLogs) this.logs.pop();
-
-    if (is5xx) {
-      this.recordAlert("HTTP_5XX_ERROR", `${method} ${path} failed with HTTP ${statusCode} (${durationMs}ms)`, "critical");
-    } else if (isSlow) {
-      this.recordAlert("SLOW_ENDPOINT", `${method} ${path} exceeded 250ms latency budget (${durationMs}ms)`, "warn");
-    }
-  }
-
-  recordAlert(code, message, severity = "warn") {
-    const alert = {
-      id: `alt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      timestamp: new Date().toISOString(),
-      code,
-      severity,
-      message,
-    };
-    this.alerts.unshift(alert);
-    if (this.alerts.length > this.maxAlerts) this.alerts.pop();
-
-    if (severity === "critical") {
-      console.error(`[ALERT CRITICAL][${code}] ${message}`);
-      const webhookUrl = process.env.ALERT_WEBHOOK_URL;
-      if (webhookUrl && /^https?:\/\//.test(webhookUrl)) {
-        fetch(webhookUrl, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: `[CuraTech CRITICAL] ${code}: ${message}`, alert }),
-        }).catch(() => {});
-      }
-    }
-  }
-
-  getSummary() {
-    const sorted = [...this.recentLatencies].sort((a, b) => a - b);
-    const avgMs = sorted.length ? Math.round((sorted.reduce((s, n) => s + n, 0) / sorted.length) * 100) / 100 : 0;
-    const p95Ms = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : 0;
-    return {
-      totalRequests: this.totalRequests,
-      error5xxCount: this.error5xxCount,
-      slowQueryCount: this.slowQueryCount,
-      avgLatencyMs: avgMs,
-      p95LatencyMs: p95Ms,
-      recentAlerts: this.alerts.slice(0, 20),
-    };
-  }
-}
-
-export const observability = new ObservabilityMonitor();
-
-/* ── 7. Input Sanitization & Payload Protection ────────────────────────── */
+/* ── 5. Input Sanitization & Payload Protection ────────────────────────── */
 const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export function sanitizeInput(val, depth = 0) {
-  if (depth > 12) return null;
+  if (depth > 12) return null; // Avoid circular/deep payload recursion
   if (val === null || val === undefined) return val;
 
   if (typeof val === "string") {
+    // Strip control characters & null bytes, trim excessive spaces
     let s = val.replace(/\0/g, "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "");
+    // Disarm basic script tag injection in plain text inputs
     s = s.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "");
     return s;
   }
@@ -384,7 +212,7 @@ export function sanitizeInput(val, depth = 0) {
   if (typeof val === "object") {
     const clean = {};
     for (const [k, v] of Object.entries(val)) {
-      if (DANGEROUS_KEYS.has(k)) continue;
+      if (DANGEROUS_KEYS.has(k)) continue; // Protect against Prototype Pollution
       clean[k] = sanitizeInput(v, depth + 1);
     }
     return clean;
@@ -393,7 +221,7 @@ export function sanitizeInput(val, depth = 0) {
   return val;
 }
 
-/* ── 8. Exponential Backoff with Jitter ────────────────────────────────── */
+/* ── 6. Exponential Backoff with Jitter ────────────────────────────────── */
 export async function retryWithBackoff(operation, maxRetries = 3, initialDelayMs = 200) {
   let attempt = 0;
   while (attempt < maxRetries) {
@@ -402,6 +230,7 @@ export async function retryWithBackoff(operation, maxRetries = 3, initialDelayMs
     } catch (err) {
       attempt++;
       if (attempt >= maxRetries) throw err;
+      // Full jitter: random between 0 and 2^attempt * initialDelay
       const maxDelay = initialDelayMs * Math.pow(2, attempt);
       const jitterDelay = Math.floor(Math.random() * maxDelay);
       await new Promise((r) => setTimeout(r, jitterDelay));
@@ -409,7 +238,7 @@ export async function retryWithBackoff(operation, maxRetries = 3, initialDelayMs
   }
 }
 
-/* ── 9. HTTP Payload Compression Helper ───────────────────────────────── */
+/* ── 7. HTTP Payload Compression Helper ───────────────────────────────── */
 export function sendCompressedJson(req, res, statusCode, data, headers = {}) {
   const jsonStr = JSON.stringify(data);
   const acceptEncoding = String(req.headers["accept-encoding"] || "");
@@ -418,9 +247,8 @@ export function sendCompressedJson(req, res, statusCode, data, headers = {}) {
     res.setHeader(k, v);
   }
   res.setHeader("Content-Type", "application/json");
-  // Never reveal framework or host server fingerprint
-  res.removeHeader("X-Powered-By");
 
+  // Only compress payloads larger than 1KB
   if (jsonStr.length > 1024) {
     if (acceptEncoding.includes("gzip")) {
       res.setHeader("Content-Encoding", "gzip");
@@ -443,7 +271,7 @@ export function sendCompressedJson(req, res, statusCode, data, headers = {}) {
   res.end(jsonStr);
 }
 
-/* ── 10. Cryptographic Password Hashing & Timing-Safe Verification ─────── */
+/* ── 8. Cryptographic Password Hashing & Timing-Safe Verification ───────── */
 export function hashPassword(plainPassword) {
   if (!plainPassword) return "";
   const salt = crypto.randomBytes(16).toString("hex");
@@ -461,20 +289,22 @@ export function verifyPassword(plainPassword, storedPassword) {
     const actualHash = crypto.scryptSync(plainPassword, salt, 64).toString("hex");
     return crypto.timingSafeEqual(Buffer.from(actualHash, "hex"), Buffer.from(expectedHash, "hex"));
   }
+  // Constant-time fallback for existing legacy plaintext passwords
   const a = Buffer.from(plainPassword);
   const b = Buffer.from(storedPassword);
   if (a.length !== b.length) return false;
   return crypto.timingSafeEqual(a, b);
 }
 
-/* ── 11. Document Identifier Sanitization ──────────────────────────────── */
+/* ── 9. Document Identifier Sanitization (Anti-Path Traversal) ─────────── */
 export function isValidDocumentId(id) {
   if (typeof id !== "string") return false;
   const clean = id.trim();
+  // Valid Firestore IDs: 1 to 128 characters, alphanumeric plus dash and underscore
   return /^[a-zA-Z0-9_-]{1,128}$/.test(clean);
 }
 
-/* ── 12. Cryptographic Session Token & RBAC Claims Engine ───────────────── */
+/* ── 10. Cryptographic Session Token & RBAC Claims Engine ───────────────── */
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString("hex");
 
 export function createSessionToken(user) {
@@ -483,7 +313,7 @@ export function createSessionToken(user) {
     username: user.username,
     role: user.role || "staff",
     branchId: user.branchId || "br_main",
-    exp: Date.now() + 24 * 60 * 60 * 1000,
+    exp: Date.now() + 24 * 60 * 60 * 1000, // 24-hour validity
   };
   const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
   const signature = crypto.createHmac("sha256", SESSION_SECRET).update(body).digest("base64url");
@@ -525,7 +355,7 @@ export function getCallerAuth(req) {
   return null;
 }
 
-/* ── 13. Safe Error Formatter (Prevent Information & Stack Leaks) ──────── */
+/* ── 11. Safe Error Formatter (Prevent Information Disclosure) ─────────── */
 export function formatSafeError(err, traceId, isProd = process.env.NODE_ENV === "production") {
   if (!err) return { success: false, error: "An unexpected error occurred", traceId };
   if (err.statusCode && err.statusCode < 500) {
@@ -545,7 +375,7 @@ export function formatSafeError(err, traceId, isProd = process.env.NODE_ENV === 
   };
 }
 
-/* ── 14. CORS Origin Validator ─────────────────────────────────────────── */
+/* ── 12. CORS Origin Validator ─────────────────────────────────────────── */
 export function getSafeCorsOrigin(req) {
   const origin = req.headers["origin"];
   if (!origin) return "*";

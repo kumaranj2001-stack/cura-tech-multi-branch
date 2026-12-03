@@ -1,7 +1,0 @@
-node_modules/
-dist/
-.git/
-backups/
-*.log
-*.lock
-package-lock.json

@@ -1,7 +1,5 @@
 import http from "node:http";
 import os from "node:os";
-import fs from "node:fs";
-import path from "node:path";
 import crypto from "node:crypto";
 import { parseInvoiceDocument } from "./intelligentParser.mjs";
 import { calculateBillingTotals } from "./billingCalculator.mjs";
@@ -20,24 +18,14 @@ import {
   buildDesktopLauncherFile,
   computeGstFilingSummary,
 } from "./supportHandler.mjs";
-import {
-  resolveServiceForPath,
-  selectUpstreamInstance,
-  getGatewaySnapshot,
-} from "./gatewayRegistry.mjs";
 import { db, COLLECTIONS, firebaseConfig } from "./firebase.mjs";
 import { collection, doc, getDoc, getDocs, setDoc, deleteDoc, writeBatch } from "firebase/firestore";
 import {
   getOrCreateTraceId,
-  maskIp,
   enforceRateLimit,
   rateLimiter,
-  responseCache,
   idempotencyManager,
   openRouterCircuitBreaker,
-  firestoreCircuitBreaker,
-  paymentGatewayCircuitBreaker,
-  observability,
   sanitizeInput,
   retryWithBackoff,
   sendCompressedJson,
@@ -127,56 +115,16 @@ const server = http.createServer(async (req, res) => {
   res.req = req;
   const traceId = getOrCreateTraceId(req);
   res.setHeader("X-Request-Id", traceId);
-  res.removeHeader("X-Powered-By");
   setCorsHeaders(res, traceId);
 
   const startTime = Date.now();
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
 
-  // HTTPS enforcement behind reverse proxy / production ingress (exempt local health checks)
-  const forwardedProto = String(req.headers["x-forwarded-proto"] || "").toLowerCase();
-  if (config.forceHttps && forwardedProto === "http" && url.pathname !== "/api/health") {
-    const targetHost = req.headers.host || new URL(config.publicDomain).host;
-    res.writeHead(301, {
-      Location: `https://${targetHost}${url.pathname}${url.search}`,
-      "Strict-Transport-Security": "max-age=31536000; includeSubDomains; preload",
-    });
-    res.end();
-    return;
-  }
-
-  // API Gateway Service Discovery routing metadata
-  const targetService = resolveServiceForPath(url.pathname);
-  const selectedUpstream = selectUpstreamInstance(targetService);
-  res.setHeader("X-Gateway-Service", targetService);
-
-  // Structured request logging + observability ring buffer with IP redaction
-  const rawIp = req.headers["x-forwarded-for"]?.split(",")[0]?.trim() || req.socket?.remoteAddress || "";
-  const clientHash = maskIp(rawIp);
+  // Structured request logging with trace ID
   res.on("finish", () => {
     const duration = Date.now() - startTime;
-    observability.recordRequest({
-      traceId,
-      method: req.method,
-      path: url.pathname,
-      statusCode: res.statusCode,
-      durationMs: duration,
-      clientHash,
-    });
     if (url.pathname !== "/api/health" || duration > 100) {
-      console.log(
-        JSON.stringify({
-          ts: new Date().toISOString(),
-          traceId: traceId.slice(0, 8),
-          service: targetService,
-          upstream: selectedUpstream,
-          status: res.statusCode,
-          method: req.method,
-          path: url.pathname,
-          durationMs: duration,
-          client: clientHash,
-        })
-      );
+      console.log(`[${new Date().toISOString()}] [trace:${traceId.slice(0, 8)}] [HTTP ${res.statusCode}] ${req.method} ${url.pathname} (${duration}ms)`);
     }
   });
 
@@ -187,13 +135,11 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // Differential Rate Limiting across endpoint boundaries (IP + User Subject)
+  // Differential Rate Limiting across endpoint boundaries
   let rateCategory = "read";
   if (url.pathname.startsWith("/api/auth")) {
     rateCategory = "auth";
-  } else if (url.pathname.startsWith("/api/payments")) {
-    rateCategory = "payment";
-  } else if (url.pathname === "/api/system/purge" || url.pathname === "/api/data/purge" || url.pathname === "/api/audit/clear" || url.pathname.startsWith("/api/system/backup")) {
+  } else if (url.pathname === "/api/system/purge" || url.pathname === "/api/data/purge" || url.pathname === "/api/audit/clear") {
     rateCategory = "system";
   } else if (req.method === "POST" || req.method === "PUT" || req.method === "DELETE" || req.method === "PATCH") {
     rateCategory = "write";
@@ -201,12 +147,9 @@ const server = http.createServer(async (req, res) => {
     rateCategory = "read";
   }
 
-  const callerAuth = getCallerAuth(req);
-  const userSubject = callerAuth?.uid || req.headers["x-user-role"] || null;
-
   // Exempt health checks so load balancers & monitoring probes are never throttled
   if (url.pathname !== "/api/health" && url.pathname !== "/") {
-    if (!enforceRateLimit(req, res, rateCategory, userSubject)) {
+    if (!enforceRateLimit(req, res, rateCategory)) {
       return;
     }
   }
@@ -267,16 +210,12 @@ const server = http.createServer(async (req, res) => {
         },
         circuitBreakers: {
           openRouter: openRouterCircuitBreaker.getStatus(),
-          firestore: firestoreCircuitBreaker.getStatus(),
-          paymentGateway: paymentGatewayCircuitBreaker.getStatus(),
         },
-        cache: responseCache.getStats(),
       },
-      observability: observability.getSummary(),
-      environment: config.env,
-      stagingIsolated: config.isStaging,
       firebase: {
         projectId: firebaseConfig.projectId,
+        authDomain: firebaseConfig.authDomain,
+        storageBucket: firebaseConfig.storageBucket,
         status: "connected",
       },
       timestamp: new Date().toISOString(),
@@ -307,14 +246,10 @@ const server = http.createServer(async (req, res) => {
       security: {
         activeRateLimitBuckets: rateLimiter.buckets.size,
         activeIdempotencyKeys: idempotencyManager.cache.size,
-        cache: responseCache.getStats(),
         circuitBreakers: {
           openRouter: openRouterCircuitBreaker.getStatus(),
-          firestore: firestoreCircuitBreaker.getStatus(),
-          paymentGateway: paymentGatewayCircuitBreaker.getStatus(),
         },
       },
-      observability: observability.getSummary(),
     }, req);
   }
 
@@ -612,32 +547,18 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // Inventory Medicine List & Search Endpoint (Indexed, Cached, Cursor-Paginated)
+  // Inventory Medicine List & Search Endpoint
   if (req.method === "GET" && (url.pathname === "/api/inventory/medicines" || url.pathname === "/api/medicines" || url.pathname === "/api/inventory/search")) {
-    const queryStart = Date.now();
     const q = url.searchParams.get("q") || url.searchParams.get("search") || "";
     const branchId = url.searchParams.get("branchId") || "";
-    const cursor = url.searchParams.get("cursor") || "";
-    const limit = url.searchParams.get("limit") || "";
-    const fields = url.searchParams.get("fields") || "";
-    const cacheKey = `med:${branchId}:${q}:${cursor}:${limit}:${fields}`;
-    const cached = responseCache.get(cacheKey);
-    if (cached) {
-      res.setHeader("X-Cache-Lookup", "HIT");
-      res.setHeader("X-Response-Time-Ms", String(Date.now() - queryStart));
-      return sendJson(res, cached.statusCode, cached.data, req);
-    }
-
     try {
       let firestoreDocs = [];
       try {
-        firestoreDocs = await firestoreCircuitBreaker.execute(async () => {
-          const snap = await Promise.race([
-            getDocs(collection(db, COLLECTIONS.medicines)),
-            new Promise((_, reject) => setTimeout(() => reject(new Error("Firestore fetch timeout")), 1200))
-          ]);
-          return snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-        });
+        const snap = await Promise.race([
+          getDocs(collection(db, COLLECTIONS.medicines)),
+          new Promise((_, reject) => setTimeout(() => reject(new Error("Firestore fetch timeout")), 1200))
+        ]);
+        firestoreDocs = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       } catch (dbErr) {
         console.warn("[Firestore medicine fetch warning]", dbErr.message);
       }
@@ -649,21 +570,13 @@ const server = http.createServer(async (req, res) => {
         if (!existingIds.has(m.id)) combined.push(m);
       });
 
-      const result = searchMedicines(combined, { q, branchId, cursor, limit, fields });
-      const nextCursor = result.length > 0 ? result[result.length - 1].id : null;
-      const executionTimeMs = Date.now() - queryStart;
-      const payload = {
+      const result = searchMedicines(combined, { q, branchId });
+      return sendJson(res, 200, {
         success: true,
         source: firestoreDocs.length ? "firestore" : "local",
         count: result.length,
-        nextCursor,
-        executionTimeMs,
         medicines: result,
-      };
-      responseCache.set(cacheKey, 200, payload, 10000);
-      res.setHeader("X-Cache-Lookup", "MISS");
-      res.setHeader("X-Response-Time-Ms", String(executionTimeMs));
-      return sendJson(res, 200, payload, req);
+      });
     } catch (err) {
       return sendJson(res, 200, {
         success: true,
@@ -671,7 +584,7 @@ const server = http.createServer(async (req, res) => {
         count: 0,
         medicines: [],
         warning: err.message,
-      }, req);
+      });
     }
   }
 
@@ -727,7 +640,6 @@ const server = http.createServer(async (req, res) => {
         const medicineData = medicine || payload;
 
         const result = createMedicine(medicineData, medicines, { requirePurchaseDetails });
-        responseCache.invalidatePrefix("med:");
 
         // Persist without blocking the response on a slow database.
         // The in-memory store is already updated, so a following list/search sees the medicine.
@@ -774,7 +686,6 @@ const server = http.createServer(async (req, res) => {
         const { medicines = [], requirePurchaseDetails = true, supplier = "" } = payload;
 
         const result = createMedicineBatch(items, medicines, { requirePurchaseDetails, supplier });
-        responseCache.invalidatePrefix("med:");
 
         // Save batch to Firestore non-blocking with writeBatch
         void (async () => {
@@ -827,7 +738,6 @@ const server = http.createServer(async (req, res) => {
         const role = payload.role || req.headers["x-user-role"] || "";
         const { patch, medicines = [] } = payload;
         const result = updateMedicine(id, patch || payload, medicines, role);
-        responseCache.invalidatePrefix("med:");
 
         // Update in Firestore gp_medicines non-blocking
         (async () => {
@@ -967,7 +877,6 @@ const server = http.createServer(async (req, res) => {
         }
         const { medicines = [] } = payload;
         const result = deleteMedicine(id, medicines);
-        responseCache.invalidatePrefix("med:");
 
         // Delete from Firestore gp_medicines
         try {
@@ -2125,162 +2034,9 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // ── API GATEWAY, OBSERVABILITY, PAYMENT VERIFICATION & AUTOMATED BACKUPS ──
-  if (req.method === "GET" && url.pathname === "/api/gateway/services") {
-    return sendJson(res, 200, { success: true, ...getGatewaySnapshot() }, req);
-  }
-
-  if (req.method === "GET" && url.pathname === "/api/monitoring/logs") {
-    const role = (callerAuth && callerAuth.role) || req.headers["x-user-role"] || url.searchParams.get("role") || "";
-    if (!["developer", "superadmin", "admin"].includes(String(role).toLowerCase())) {
-      return sendJson(res, 403, { success: false, error: "Authorized administrative role required." }, req);
-    }
-    const limit = Math.min(250, Math.max(1, parseInt(url.searchParams.get("limit") || "50", 10) || 50));
-    return sendJson(res, 200, {
-      success: true,
-      summary: observability.getSummary(),
-      logs: observability.logs.slice(0, limit),
-    }, req);
-  }
-
-  if (req.method === "GET" && url.pathname === "/api/monitoring/alerts") {
-    return sendJson(res, 200, {
-      success: true,
-      alerts: observability.alerts.slice(0, 50),
-      summary: observability.getSummary(),
-    }, req);
-  }
-
-  if (req.method === "POST" && url.pathname === "/api/payments/verify") {
-    let body = "";
-    req.on("data", (chunk) => { body += chunk; });
-    req.on("end", async () => {
-      try {
-        const payload = sanitizeInput(body ? JSON.parse(body) : {});
-        const method = String(payload.paymentMethod || "cash").toLowerCase();
-        if (!["cash", "card", "upi"].includes(method)) {
-          return sendJson(res, 400, { success: false, error: "Unsupported payment method" }, req);
-        }
-        const items = Array.isArray(payload.items) ? payload.items : [];
-        const calc = calculateBillingTotals(items, payload.discountType || "fixed", payload.discountValue || 0);
-        const claimedTotal = Number(payload.claimedTotal);
-        if (!Number.isFinite(calc.total) || calc.total <= 0) {
-          return sendJson(res, 400, { success: false, error: "Payment total must be greater than zero." }, req);
-        }
-        if (Number.isFinite(claimedTotal) && Math.abs(claimedTotal - calc.total) > 1.0) {
-          observability.recordAlert("PAYMENT_TAMPER_ATTEMPT", `Claimed total ${claimedTotal} mismatch with calculated ${calc.total}`, "critical");
-          return sendJson(res, 400, {
-            success: false,
-            error: "Payment amount verification mismatch against line items.",
-            expectedTotal: calc.total,
-          }, req);
-        }
-        const verified = await paymentGatewayCircuitBreaker.execute(async () => ({
-          verified: true,
-          transactionRef: payload.posRef || `PAY-${method.toUpperCase()}-${Date.now().toString(36).toUpperCase()}`,
-          method,
-          verifiedTotal: calc.total,
-          subtotal: calc.subtotal,
-          taxAmount: calc.taxAmount,
-          discount: calc.discount,
-          verifiedAt: new Date().toISOString(),
-        }));
-        return sendJson(res, 200, { success: true, ...verified }, req);
-      } catch (err) {
-        return sendError(res, err.statusCode || 400, err, req);
-      }
-    });
-    return;
-  }
-
-  if (req.method === "GET" && url.pathname === "/api/system/backups") {
-    const role = (callerAuth && callerAuth.role) || req.headers["x-user-role"] || "";
-    if (!["developer", "superadmin"].includes(String(role).toLowerCase())) {
-      return sendJson(res, 403, { success: false, error: "Access Denied: Overseer role required." }, req);
-    }
-    try {
-      fs.mkdirSync(config.backup.dir, { recursive: true });
-      const files = fs.readdirSync(config.backup.dir)
-        .filter((f) => f.endsWith(".json"))
-        .sort()
-        .reverse()
-        .map((f) => {
-          const st = fs.statSync(path.join(config.backup.dir, f));
-          return { filename: f, bytes: st.size, createdAt: st.mtime.toISOString() };
-        });
-      return sendJson(res, 200, {
-        success: true,
-        retentionCount: config.backup.retentionCount,
-        intervalHours: config.backup.intervalHours,
-        backups: files,
-      }, req);
-    } catch (err) {
-      return sendError(res, 500, err, req);
-    }
-  }
-
-  if (req.method === "POST" && url.pathname === "/api/system/backup/auto") {
-    const role = (callerAuth && callerAuth.role) || req.headers["x-user-role"] || "";
-    if (!["developer", "superadmin"].includes(String(role).toLowerCase())) {
-      return sendJson(res, 403, { success: false, error: "Access Denied: Overseer role required." }, req);
-    }
-    try {
-      const result = await runAutomatedBackup("manual");
-      return sendJson(res, 200, { success: true, ...result }, req);
-    } catch (err) {
-      return sendError(res, 500, err, req);
-    }
-  }
-
   // Not found
   sendJson(res, 404, { success: false, error: `Route not found: ${req.method} ${url.pathname}` });
 });
-
-async function runAutomatedBackup(trigger = "scheduled") {
-  fs.mkdirSync(config.backup.dir, { recursive: true });
-  const collectionsToDump = ["branches", "medicines", "patients", "doctors", "invoices", "suppliers", "grns", "returns"];
-  const snapshot = {};
-  let totalRecords = 0;
-
-  for (const key of collectionsToDump) {
-    try {
-      const snap = await getDocs(collection(db, COLLECTIONS[key]));
-      snapshot[key] = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      totalRecords += snapshot[key].length;
-    } catch {
-      snapshot[key] = [];
-    }
-  }
-
-  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  const filename = `curatech-backup-${trigger}-${stamp}.json`;
-  const filePath = path.join(config.backup.dir, filename);
-  fs.writeFileSync(
-    filePath,
-    JSON.stringify({ kind: "curatech-automated-backup", trigger, createdAt: new Date().toISOString(), totalRecords, snapshot }, null, 2),
-    "utf8"
-  );
-
-  // Enforce retention policy
-  const existing = fs.readdirSync(config.backup.dir).filter((f) => f.endsWith(".json")).sort();
-  while (existing.length > config.backup.retentionCount) {
-    const oldest = existing.shift();
-    if (oldest) {
-      try { fs.unlinkSync(path.join(config.backup.dir, oldest)); } catch {}
-    }
-  }
-  return { filename, totalRecords, trigger, createdAt: new Date().toISOString() };
-}
-
-if (config.env === "production") {
-  const backupIntervalMs = config.backup.intervalHours * 60 * 60 * 1000;
-  const backupTimer = setInterval(() => {
-    runAutomatedBackup("scheduled").catch((e) =>
-      observability.recordAlert("AUTOMATED_BACKUP_FAILED", e.message, "critical")
-    );
-  }, backupIntervalMs);
-  if (backupTimer.unref) backupTimer.unref();
-}
 
 // Process stability handlers
 process.on("uncaughtException", (err) => {

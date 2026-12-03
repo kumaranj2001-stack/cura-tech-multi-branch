@@ -911,67 +911,6 @@ function grnIntelligentParserPlugin(): Plugin {
           return;
         }
 
-        // API Gateway, Monitoring & Payment Verification Endpoints (Vite Dev Middleware)
-        if (url.pathname === "/api/gateway/services" && req.method === "GET") {
-          const { getGatewaySnapshot } = await import("./server/gatewayRegistry.mjs");
-          res.setHeader("Content-Type", "application/json");
-          res.end(JSON.stringify({ success: true, ...getGatewaySnapshot() }));
-          return;
-        }
-
-        if (url.pathname === "/api/monitoring/alerts" && req.method === "GET") {
-          const { observability } = await import("./server/securityMiddleware.mjs");
-          res.setHeader("Content-Type", "application/json");
-          res.end(JSON.stringify({ success: true, alerts: observability.alerts.slice(0, 50), summary: observability.getSummary() }));
-          return;
-        }
-
-        if (url.pathname === "/api/payments/verify" && req.method === "POST") {
-          let body = "";
-          req.on("data", (chunk) => { body += chunk; });
-          req.on("end", async () => {
-            try {
-              const payload = body ? JSON.parse(body) : {};
-              const { calculateBillingTotals } = await import("./server/billingCalculator.mjs");
-              const method = String(payload.paymentMethod || "cash").toLowerCase();
-              if (!["cash", "card", "upi"].includes(method)) {
-                res.statusCode = 400;
-                res.setHeader("Content-Type", "application/json");
-                res.end(JSON.stringify({ success: false, error: "Unsupported payment method" }));
-                return;
-              }
-              const calc = calculateBillingTotals(payload.items || [], payload.discountType || "fixed", payload.discountValue || 0);
-              const claimedTotal = Number(payload.claimedTotal);
-              if (!Number.isFinite(calc.total) || calc.total <= 0) {
-                res.statusCode = 400;
-                res.setHeader("Content-Type", "application/json");
-                res.end(JSON.stringify({ success: false, error: "Payment total must be greater than zero." }));
-                return;
-              }
-              if (Number.isFinite(claimedTotal) && Math.abs(claimedTotal - calc.total) > 1.0) {
-                res.statusCode = 400;
-                res.setHeader("Content-Type", "application/json");
-                res.end(JSON.stringify({ success: false, error: "Payment total verification mismatch.", expectedTotal: calc.total }));
-                return;
-              }
-              res.setHeader("Content-Type", "application/json");
-              res.end(JSON.stringify({
-                success: true,
-                verified: true,
-                transactionRef: payload.posRef || `PAY-${method.toUpperCase()}-${Date.now().toString(36).toUpperCase()}`,
-                method,
-                verifiedTotal: calc.total,
-                verifiedAt: new Date().toISOString(),
-              }));
-            } catch (err) {
-              res.statusCode = 400;
-              res.setHeader("Content-Type", "application/json");
-              res.end(JSON.stringify({ success: false, error: err instanceof Error ? err.message : "Payment verification failed" }));
-            }
-          });
-          return;
-        }
-
         next();
       });
     },
@@ -984,17 +923,6 @@ export default defineConfig({
   resolve: {
     alias: {
       "@": path.resolve(__dirname, "src"),
-    },
-  },
-  build: {
-    sourcemap: false,
-    minify: "esbuild",
-    target: "es2020",
-    reportCompressedSize: true,
-    rollupOptions: {
-      output: {
-        manualChunks: undefined,
-      },
     },
   },
 });

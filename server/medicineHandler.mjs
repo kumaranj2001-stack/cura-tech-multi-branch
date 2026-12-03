@@ -428,36 +428,8 @@ export function searchMedicines(medicines = [], options = {}) {
   const indexed = Array.from(map.values());
   // Autocomplete queries stay short. A full catalog list (no query) must include
   // newly registered medicines so the GRN product search can find them.
-  let out = q ? indexed.slice(0, 30) : indexed;
-
-  // Optional cursor-based pagination & field projection for large datasets
-  if (options.cursor || options.limit) {
-    const limit = Math.min(200, Math.max(1, parseInt(String(options.limit || "50"), 10) || 50));
-    let startIdx = 0;
-    if (options.cursor) {
-      const idx = out.findIndex((m) => m.id === options.cursor);
-      startIdx = idx >= 0 ? idx + 1 : 0;
-    }
-    out = out.slice(startIdx, startIdx + limit);
-  }
-
-  if (options.fields) {
-    const allowedFields = String(options.fields)
-      .split(",")
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (allowedFields.length > 0) {
-      out = out.map((m) => {
-        const projected = { id: m.id };
-        for (const f of allowedFields) {
-          if (m[f] !== undefined) projected[f] = m[f];
-        }
-        return projected;
-      });
-    }
-  }
-
-  return out;
+  if (q) return indexed.slice(0, 30);
+  return indexed;
 }
 
 /**

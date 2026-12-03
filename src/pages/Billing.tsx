@@ -460,46 +460,14 @@ const Billing: React.FC = () => {
       posTimers.current.push(window.setTimeout(() => setPosFlow({ step: "done", amount }), 4600));
       posTimers.current.push(window.setTimeout(() => {
         setPosFlow(null);
-        void finalize(`POS-${Date.now().toString().slice(-8)}`);
+        finalize(`POS-${Date.now().toString().slice(-8)}`);
       }, 5600));
       return;
     }
-    void finalize();
+    finalize();
   };
 
-  const finalize = async (posRef?: string) => {
-    const effectivePayMethod = flags.paymentsMaster ? payMethod : "cash";
-    let verifiedRef = posRef;
-    try {
-      const verifyRes = await fetch("/api/payments/verify", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Idempotency-Key": `pay_${currentUser?.id || "anon"}_${data.counters.invoice + 1}_${totals.total}`,
-        },
-        body: JSON.stringify({
-          paymentMethod: effectivePayMethod,
-          items,
-          discountType,
-          discountValue: discountValue === "" ? 0 : discountValue,
-          claimedTotal: totals.total,
-          posRef,
-        }),
-      });
-      if (verifyRes.ok) {
-        const json = await verifyRes.json();
-        if (json?.success && json.transactionRef && !verifiedRef) {
-          verifiedRef = json.transactionRef;
-        }
-      } else if (verifyRes.status === 400) {
-        const errJson = await verifyRes.json().catch(() => ({}));
-        setWarning(errJson.error || "Payment verification failed. Please review line items.");
-        return;
-      }
-    } catch {
-      // Offline / static mode continues cleanly using local atomic calculation
-    }
-
+  const finalize = (posRef?: string) => {
     const newCounter = data.counters.invoice + 1;
     const activePat = patientId ? data.patients.find((p) => p.id === patientId) : undefined;
     const inv: Invoice = {
@@ -525,8 +493,8 @@ const Billing: React.FC = () => {
       total: totals.total,
       date: new Date().toISOString(),
       createdBy: currentUser?.username || "unknown",
-      paymentMethod: effectivePayMethod,
-      posRef: verifiedRef,
+      paymentMethod: flags.paymentsMaster ? payMethod : "cash",
+      posRef,
       hasNarcotic,
       prescriptionUrl: hasNarcotic ? (rxUrl || activePat?.prescriptionUrl) : undefined,
       prescriptionName: hasNarcotic ? (rxName || activePat?.prescriptionName) : undefined,
