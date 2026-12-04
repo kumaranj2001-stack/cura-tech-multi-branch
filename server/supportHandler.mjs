@@ -314,6 +314,37 @@ async function fetchVercelBlobInstallers() {
   }
 }
 
+function pickPreferredBlobAsset(blobFiles, spec) {
+  const candidates = (Array.isArray(blobFiles) ? blobFiles : []).filter((b) => {
+    const pname = String(b?.pathname || b?.url || "").toLowerCase();
+    return pname.endsWith(spec.ext.toLowerCase()) && (b?.downloadUrl || b?.url);
+  });
+  if (candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0];
+
+  // Prefer x64/amd64/x86_64 for Windows & Linux installers instead of alphabetical arm64 match
+  if (spec.id === "windows-exe" || spec.id === "windows-msi" || spec.id === "linux-deb" || spec.id === "linux-rpm") {
+    const x64Match = candidates.find((b) => {
+      const n = String(b.pathname || b.url).toLowerCase();
+      return n.includes("x64") || n.includes("amd64") || n.includes("x86_64");
+    });
+    if (x64Match) return x64Match;
+    const nonArmMatch = candidates.find((b) => !String(b.pathname || b.url).toLowerCase().includes("arm64"));
+    if (nonArmMatch) return nonArmMatch;
+  }
+
+  // For macOS DMG prefer Apple Silicon (arm64) or universal first, otherwise x64
+  if (spec.id === "macos-dmg") {
+    const armOrUniv = candidates.find((b) => {
+      const n = String(b.pathname || b.url).toLowerCase();
+      return n.includes("arm64") || n.includes("universal");
+    });
+    if (armOrUniv) return armOrUniv;
+  }
+
+  return candidates[0];
+}
+
 export async function getDesktopReleases(originUrl = DEFAULT_VERCEL_URL) {
   const cleanOrigin = String(originUrl || DEFAULT_VERCEL_URL).replace(/\/+$/, "");
   const vercelUrl = cleanOrigin.includes("vercel.app") ? cleanOrigin : DEFAULT_VERCEL_URL;
@@ -371,10 +402,7 @@ export async function getDesktopReleases(originUrl = DEFAULT_VERCEL_URL) {
       }
 
       // 2. Check linked Vercel Blob Store binaries (queried server-side via protected token)
-      const blobMatch = blobFiles.find((b) => {
-        const pname = String(b?.pathname || b?.url || "").toLowerCase();
-        return pname.endsWith(spec.ext.toLowerCase()) && (b?.downloadUrl || b?.url);
-      });
+      const blobMatch = pickPreferredBlobAsset(blobFiles, spec);
       if (blobMatch) {
         const blobName = path.posix.basename(String(blobMatch.pathname || defaultName));
         return {

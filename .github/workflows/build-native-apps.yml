@@ -2,6 +2,22 @@ name: Build Native Desktop & Android Installers
 
 on:
   push:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "server/**"
+      - "api/**"
+      - "electron/**"
+      - "build/**"
+      - "public/**"
+      - "scripts/upload-blob-releases.mjs"
+      - "capacitor.config.ts"
+      - "electron-builder.yml"
+      - "package.json"
+      - "index.html"
+      - "vercel.json"
+      - ".github/workflows/build-native-apps.yml"
     tags:
       - "v*"
   workflow_dispatch:
@@ -147,6 +163,26 @@ jobs:
           npx cap sync android
           mkdir -p android/app/src/main/res/drawable
           cp build/icon.png android/app/src/main/res/drawable/splash.png || true
+          if command -v convert >/dev/null 2>&1; then
+            for dir in android/app/src/main/res/mipmap-mdpi android/app/src/main/res/mipmap-hdpi android/app/src/main/res/mipmap-xhdpi android/app/src/main/res/mipmap-xxhdpi android/app/src/main/res/mipmap-xxxhdpi; do
+              mkdir -p "$dir"
+            done
+            convert build/icon.png -resize 48x48 android/app/src/main/res/mipmap-mdpi/ic_launcher.png
+            convert build/icon.png -resize 48x48 android/app/src/main/res/mipmap-mdpi/ic_launcher_round.png
+            convert build/icon.png -resize 72x72 android/app/src/main/res/mipmap-hdpi/ic_launcher.png
+            convert build/icon.png -resize 72x72 android/app/src/main/res/mipmap-hdpi/ic_launcher_round.png
+            convert build/icon.png -resize 96x96 android/app/src/main/res/mipmap-xhdpi/ic_launcher.png
+            convert build/icon.png -resize 96x96 android/app/src/main/res/mipmap-xhdpi/ic_launcher_round.png
+            convert build/icon.png -resize 144x144 android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png
+            convert build/icon.png -resize 144x144 android/app/src/main/res/mipmap-xxhdpi/ic_launcher_round.png
+            convert build/icon.png -resize 192x192 android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+            convert build/icon.png -resize 192x192 android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png
+            convert build/icon.png -resize 108x108 android/app/src/main/res/mipmap-mdpi/ic_launcher_foreground.png
+            convert build/icon.png -resize 162x162 android/app/src/main/res/mipmap-hdpi/ic_launcher_foreground.png
+            convert build/icon.png -resize 216x216 android/app/src/main/res/mipmap-xhdpi/ic_launcher_foreground.png
+            convert build/icon.png -resize 324x324 android/app/src/main/res/mipmap-xxhdpi/ic_launcher_foreground.png
+            convert build/icon.png -resize 432x432 android/app/src/main/res/mipmap-xxxhdpi/ic_launcher_foreground.png
+          fi
 
       - name: Build & Sign Android APK
         env:
@@ -185,44 +221,34 @@ jobs:
     if: always() && (needs.build-desktop.result == 'success' || needs.build-android.result == 'success')
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+
       - name: Download compiled platform installers
         uses: actions/download-artifact@v4
         with:
           path: all-releases
           merge-multiple: true
 
-      - name: Generate SHA-256 verification checksums & manifest
+      - name: Generate SHA-256 verification checksums
         run: |
           cd all-releases
           sha256sum * > SHA256SUMS.txt
 
-      - name: Upload compiled installers directly to Vercel Blob Store
+      - name: Install @vercel/blob SDK & upload all installers to Vercel Blob Store
         env:
           BLOB_STORE_ID: ${{ secrets.BLOB_STORE_ID }}
           BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+          RELEASE_VERSION: "1.0.0"
         run: |
-          if [ -z "$BLOB_READ_WRITE_TOKEN" ]; then
-            echo "::warning::BLOB_READ_WRITE_TOKEN secret not set in GitHub Actions; skipping Vercel Blob upload."
-            exit 0
-          fi
           npm install --no-save @vercel/blob
-          node --input-type=module -e "
-            import fs from 'node:fs';
-            import path from 'node:path';
-            import { put } from '@vercel/blob';
-            const files = fs.readdirSync('all-releases');
-            for (const f of files) {
-              const full = path.join('all-releases', f);
-              if (!fs.statSync(full).isFile()) continue;
-              const fileStream = fs.createReadStream(full);
-              await put('releases/' + f, fileStream, {
-                access: 'public',
-                addRandomSuffix: false,
-                allowOverwrite: true,
-              });
-              console.log('Uploaded artifact cleanly to Vercel Blob: releases/' + f);
-            }
-          "
+          node scripts/upload-blob-releases.mjs all-releases
 
   publish-release:
     name: Publish GitHub Release

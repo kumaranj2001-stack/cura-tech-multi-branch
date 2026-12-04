@@ -14,7 +14,8 @@
     "electron:start": "npx --yes electron .",
     "desktop:win": "npm run build && npx --yes electron-builder --win nsis msi --config electron-builder.yml",
     "desktop:mac": "npm run build && npx --yes electron-builder --mac dmg --config electron-builder.yml",
-    "desktop:linux": "npm run build && npx --yes electron-builder --linux deb rpm --config electron-builder.yml"
+    "desktop:linux": "npm run build && npx --yes electron-builder --linux deb rpm --config electron-builder.yml",
+    "release:upload": "node scripts/upload-blob-releases.mjs"
   },
   "dependencies": {
     "clsx": "2.1.1",
