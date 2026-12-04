@@ -179,8 +179,53 @@ jobs:
           path: release/*.apk
           if-no-files-found: error
 
+  upload-vercel-blob:
+    name: Upload Installers to Vercel Blob Store
+    needs: [build-desktop, build-android]
+    if: always() && (needs.build-desktop.result == 'success' || needs.build-android.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download compiled platform installers
+        uses: actions/download-artifact@v4
+        with:
+          path: all-releases
+          merge-multiple: true
+
+      - name: Generate SHA-256 verification checksums & manifest
+        run: |
+          cd all-releases
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Upload compiled installers directly to Vercel Blob Store
+        env:
+          BLOB_STORE_ID: ${{ secrets.BLOB_STORE_ID }}
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+        run: |
+          if [ -z "$BLOB_READ_WRITE_TOKEN" ]; then
+            echo "::warning::BLOB_READ_WRITE_TOKEN secret not set in GitHub Actions; skipping Vercel Blob upload."
+            exit 0
+          fi
+          npm install --no-save @vercel/blob
+          node --input-type=module -e "
+            import fs from 'node:fs';
+            import path from 'node:path';
+            import { put } from '@vercel/blob';
+            const files = fs.readdirSync('all-releases');
+            for (const f of files) {
+              const full = path.join('all-releases', f);
+              if (!fs.statSync(full).isFile()) continue;
+              const fileStream = fs.createReadStream(full);
+              await put('releases/' + f, fileStream, {
+                access: 'public',
+                addRandomSuffix: false,
+                allowOverwrite: true,
+              });
+              console.log('Uploaded artifact cleanly to Vercel Blob: releases/' + f);
+            }
+          "
+
   publish-release:
-    name: Verify Checksums & Publish GitHub Release
+    name: Publish GitHub Release
     needs: [build-desktop, build-android]
     if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.release_tag != ''
     runs-on: ubuntu-latest
@@ -203,11 +248,3 @@ jobs:
           name: CuraTech Pharmacy ${{ github.event.inputs.release_tag || github.ref_name }}
           files: all-releases/*
           generate_release_notes: true
-
-      - name: Upload installers to Vercel Blob CDN (optional)
-        if: env.BLOB_READ_WRITE_TOKEN != ''
-        env:
-          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
-        run: |
-          npm install --no-save @vercel/blob
-          node -e "const fs=require('fs'),path=require('path'); const {put}=require('@vercel/blob'); (async()=>{ for (const f of fs.readdirSync('all-releases')) { const full=path.join('all-releases',f); if(fs.statSync(full).isFile()) { const res=await put('releases/'+f, fs.readFileSync(full), { access:'public', addRandomSuffix:false }); console.log('Uploaded:', res.url); } } })().catch(e=>{console.error(e); process.exit(1);});"

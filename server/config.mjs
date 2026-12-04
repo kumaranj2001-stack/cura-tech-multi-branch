@@ -40,17 +40,42 @@ function loadEnv() {
 
 loadEnv();
 
-// Helper to mask sensitive keys in logs or diagnostic endpoints
+// Redact sensitive secrets in all logs or diagnostic endpoints
 export function maskSecret(secret = "") {
   if (!secret || secret.length < 8) return "••••••••";
   return `${secret.slice(0, 4)}••••••••${secret.slice(-4)}`;
 }
 
+// Safely resolve Store ID from env or Vercel Blob RW token without ever exposing raw credentials
+function resolveBlobStoreId() {
+  const explicit = (process.env.BLOB_STORE_ID || "").trim().replace(/^["']|["']$/g, "");
+  if (explicit) return explicit;
+  const tok = (process.env.BLOB_READ_WRITE_TOKEN || "").trim().replace(/^["']|["']$/g, "");
+  const match = tok.match(/^vercel_blob_rw_([A-Za-z0-9]+)_/);
+  return match ? `store_${match[1]}` : "";
+}
+
+const resolvedBlobStoreId = resolveBlobStoreId();
+const resolvedBlobToken = (process.env.BLOB_READ_WRITE_TOKEN || "").trim().replace(/^["']|["']$/g, "");
+
+// Keep raw Blob credentials sealed in a server-only closure (excluded from JSON.stringify / Object.keys)
+const _sealedSecrets = new WeakMap();
+
+export function getSealedVercelBlobCredentials() {
+  return _sealedSecrets.get(config.vercelBlob) || { storeId: "", token: "" };
+}
+
 export const config = {
   port: parseInt(process.env.PORT || "3001", 10),
   openRouter: {
-    apiKey: process.env.OPENROUTER_API_KEY || process.env.VITE_OPENROUTER_API_KEY || "",
-    isConfigured: Boolean(process.env.OPENROUTER_API_KEY || process.env.VITE_OPENROUTER_API_KEY),
+    apiKey: process.env.OPENROUTER_API_KEY || "",
+    isConfigured: Boolean(process.env.OPENROUTER_API_KEY),
+  },
+  vercelBlob: {
+    maskedStoreId: resolvedBlobStoreId ? maskSecret(resolvedBlobStoreId) : "",
+    maskedToken: resolvedBlobToken ? maskSecret(resolvedBlobToken) : "",
+    isConfigured: Boolean(resolvedBlobToken && resolvedBlobStoreId),
+    apiEndpoint: "https://blob.vercel-storage.com",
   },
   firebase: {
     apiKey: process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || "",
@@ -61,3 +86,8 @@ export const config = {
     appId: process.env.FIREBASE_APP_ID || process.env.VITE_FIREBASE_APP_ID || "",
   },
 };
+
+_sealedSecrets.set(config.vercelBlob, Object.freeze({
+  storeId: resolvedBlobStoreId,
+  token: resolvedBlobToken,
+}));

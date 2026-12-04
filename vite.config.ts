@@ -954,6 +954,7 @@ function grnIntelligentParserPlugin(): Plugin {
 
 // https://vite.dev/config/
 export default defineConfig({
+  envPrefix: "VITE_",
   plugins: [react(), tailwindcss(), viteSingleFile(), grnIntelligentParserPlugin()],
   resolve: {
     alias: {

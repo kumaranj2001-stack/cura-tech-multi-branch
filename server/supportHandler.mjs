@@ -5,6 +5,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { config, getSealedVercelBlobCredentials } from "./config.mjs";
 
 export const WHATSAPP_SUPPORT_NUMBER = "+91 89407 12139";
 export const WHATSAPP_SUPPORT_DIGITS = "918940712139";
@@ -291,6 +292,28 @@ async function checkRemoteHead(url) {
   }
 }
 
+async function fetchVercelBlobInstallers() {
+  const { token } = getSealedVercelBlobCredentials();
+  if (!config.vercelBlob?.isConfigured || !token) return [];
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    const resp = await fetch(`${config.vercelBlob.apiEndpoint}?prefix=releases/&limit=100`, {
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "x-api-version": "7",
+      },
+    });
+    clearTimeout(timer);
+    if (!resp.ok) return [];
+    const data = await resp.json();
+    return Array.isArray(data?.blobs) ? data.blobs : [];
+  } catch {
+    return [];
+  }
+}
+
 export async function getDesktopReleases(originUrl = DEFAULT_VERCEL_URL) {
   const cleanOrigin = String(originUrl || DEFAULT_VERCEL_URL).replace(/\/+$/, "");
   const vercelUrl = cleanOrigin.includes("vercel.app") ? cleanOrigin : DEFAULT_VERCEL_URL;
@@ -298,22 +321,27 @@ export async function getDesktopReleases(originUrl = DEFAULT_VERCEL_URL) {
   let releaseTag = "v1.0.0";
   let publishedAssets = [];
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 2500);
-    const resp = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
-      signal: controller.signal,
-      headers: { Accept: "application/vnd.github+json", "User-Agent": "CuraTech-Pharmacy-ERP" },
-    });
-    clearTimeout(timer);
-    if (resp.ok) {
-      const json = await resp.json();
-      if (json?.tag_name) releaseTag = json.tag_name;
-      if (Array.isArray(json?.assets)) publishedAssets = json.assets;
-    }
-  } catch {
-    // Fallback cleanly to local/CDN installer checks
-  }
+  const [blobFiles, ghResp] = await Promise.all([
+    fetchVercelBlobInstallers(),
+    (async () => {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 2500);
+        const resp = await fetch(`https://api.github.com/repos/${GITHUB_REPO}/releases/latest`, {
+          signal: controller.signal,
+          headers: { Accept: "application/vnd.github+json", "User-Agent": "CuraTech-Pharmacy-ERP" },
+        });
+        clearTimeout(timer);
+        if (resp.ok) return await resp.json();
+      } catch {
+        // Fallback cleanly to local/Blob/CDN installer checks
+      }
+      return null;
+    })(),
+  ]);
+
+  if (ghResp?.tag_name) releaseTag = ghResp.tag_name;
+  if (Array.isArray(ghResp?.assets)) publishedAssets = ghResp.assets;
 
   const version = releaseTag.replace(/^v/i, "");
   const formatSize = (bytes, fallbackLabel) =>
@@ -342,7 +370,29 @@ export async function getDesktopReleases(originUrl = DEFAULT_VERCEL_URL) {
         };
       }
 
-      // 2. Check Vercel public/downloads/ static Edge CDN URL directly if hosted remotely
+      // 2. Check linked Vercel Blob Store binaries (queried server-side via protected token)
+      const blobMatch = blobFiles.find((b) => {
+        const pname = String(b?.pathname || b?.url || "").toLowerCase();
+        return pname.endsWith(spec.ext.toLowerCase()) && (b?.downloadUrl || b?.url);
+      });
+      if (blobMatch) {
+        const blobName = path.posix.basename(String(blobMatch.pathname || defaultName));
+        return {
+          id: spec.id,
+          platform: spec.platform,
+          badge: spec.badge,
+          size: formatSize(blobMatch.size, spec.fallbackSize),
+          filename: blobName,
+          downloadUrl: blobMatch.downloadUrl || blobMatch.url,
+          mime: spec.mime,
+          ready: true,
+          source: "vercel-blob",
+          description: spec.description,
+          actionType: "installer",
+        };
+      }
+
+      // 3. Check Vercel public/downloads/ static Edge CDN URL directly if hosted remotely
       if (cleanOrigin && /^https?:\/\//i.test(cleanOrigin)) {
         const candidates = spec.candidateFilenames ? spec.candidateFilenames(version) : [defaultName];
         for (const candidate of candidates) {
