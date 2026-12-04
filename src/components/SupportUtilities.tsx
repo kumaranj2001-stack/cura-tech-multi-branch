@@ -656,6 +656,45 @@ export const SupportUtilities: React.FC = () => {
     ];
   };
 
+  const probeStaticPublicDownloads = async (items: DesktopReleaseItem[]): Promise<DesktopReleaseItem[]> => {
+    const candidateMap: Record<string, string[]> = {
+      "windows-exe": ["CuraTech-Pharmacy-Setup-1.0.0-x64.exe", "CuraTech-Pharmacy-Setup-1.0.0.exe", "CuraTech-Setup-1.0.0.exe"],
+      "windows-msi": ["CuraTech-Pharmacy-Setup-1.0.0-x64.msi", "CuraTech-Pharmacy-Setup-1.0.0.msi"],
+      "macos-dmg": ["CuraTech-Pharmacy-1.0.0-arm64.dmg", "CuraTech-Pharmacy-1.0.0-x64.dmg", "CuraTech-Pharmacy-1.0.0.dmg", "CuraTech-1.0.0.dmg"],
+      "linux-deb": ["CuraTech-Pharmacy-1.0.0-amd64.deb", "CuraTech-Pharmacy-1.0.0-x64.deb"],
+      "linux-rpm": ["CuraTech-Pharmacy-1.0.0-x86_64.rpm", "CuraTech-Pharmacy-1.0.0-x64.rpm"],
+      "android-apk": ["CuraTech-Pharmacy-v1.0.0.apk", "CuraTech-v1.0.apk", "CuraTech-Pharmacy.apk"],
+    };
+
+    return Promise.all(
+      items.map(async (item) => {
+        if (item.actionType !== "installer" || item.ready) return item;
+        const candidates = candidateMap[item.id] || (item.filename ? [item.filename] : []);
+        for (const fname of candidates) {
+          try {
+            const url = `/downloads/${encodeURIComponent(fname)}`;
+            const headRes = await fetch(url, { method: "HEAD" });
+            const ct = (headRes.headers.get("content-type") || "").toLowerCase();
+            const len = Number(headRes.headers.get("content-length") || 0);
+            if (headRes.ok && !ct.includes("text/html") && len >= 1024) {
+              return {
+                ...item,
+                filename: fname,
+                downloadUrl: url,
+                size: `${(len / (1024 * 1024)).toFixed(1)} MB`,
+                ready: true,
+                source: "vercel-public",
+              };
+            }
+          } catch {
+            // Continue probing next candidate
+          }
+        }
+        return item;
+      })
+    );
+  };
+
   const openDesktopPortal = async () => {
     setBinaryAlert(null);
     setDesktopOpen(true);
@@ -668,7 +707,8 @@ export const SupportUtilities: React.FC = () => {
         const json = await res.json();
         if (Array.isArray(json.releases) && json.releases.length > 0) {
           if (json.appUrl) setPortalUrl(json.appUrl);
-          setDesktopReleases(json.releases);
+          const resolved = await probeStaticPublicDownloads(json.releases);
+          setDesktopReleases(resolved);
           setDesktopLoading(false);
           return;
         }
@@ -681,7 +721,8 @@ export const SupportUtilities: React.FC = () => {
       const ghRes = await fetch("https://api.github.com/repos/kumaranj2001-stack/cura-tech-multi-branch/releases/latest");
       if (ghRes.ok) {
         const gh = await ghRes.json();
-        setDesktopReleases(buildFallbackNativeReleases(activeOrigin, gh.assets || []));
+        const resolved = await probeStaticPublicDownloads(buildFallbackNativeReleases(activeOrigin, gh.assets || []));
+        setDesktopReleases(resolved);
         setDesktopLoading(false);
         return;
       }
@@ -689,7 +730,8 @@ export const SupportUtilities: React.FC = () => {
       // Static fallback below
     }
 
-    setDesktopReleases(buildFallbackNativeReleases(activeOrigin));
+    const resolved = await probeStaticPublicDownloads(buildFallbackNativeReleases(activeOrigin));
+    setDesktopReleases(resolved);
     setDesktopLoading(false);
   };
 

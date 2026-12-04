@@ -198,6 +198,7 @@ const INSTALLER_CATALOG = [
     mime: "application/vnd.microsoft.portable-executable",
     fallbackSize: "NSIS Installer",
     defaultFilename: (v) => `CuraTech-Pharmacy-Setup-${v}-x64.exe`,
+    candidateFilenames: (v) => [`CuraTech-Pharmacy-Setup-${v}-x64.exe`, `CuraTech-Pharmacy-Setup-${v}.exe`, `CuraTech-Setup-${v}.exe`],
     description: "Standalone Electron desktop wrapper for the Vercel web portal with window isolation, taskbar icon, and system tray.",
   },
   {
@@ -208,6 +209,7 @@ const INSTALLER_CATALOG = [
     mime: "application/x-msi",
     fallbackSize: "MSI Package",
     defaultFilename: (v) => `CuraTech-Pharmacy-Setup-${v}-x64.msi`,
+    candidateFilenames: (v) => [`CuraTech-Pharmacy-Setup-${v}-x64.msi`, `CuraTech-Pharmacy-Setup-${v}.msi`],
     description: "Per-machine Windows Installer package for silent IT deployment across pharmacy counters.",
   },
   {
@@ -218,6 +220,7 @@ const INSTALLER_CATALOG = [
     mime: "application/x-apple-diskimage",
     fallbackSize: "macOS DMG",
     defaultFilename: (v) => `CuraTech-Pharmacy-${v}-arm64.dmg`,
+    candidateFilenames: (v) => [`CuraTech-Pharmacy-${v}-arm64.dmg`, `CuraTech-Pharmacy-${v}-x64.dmg`, `CuraTech-Pharmacy-${v}.dmg`, `CuraTech-${v}.dmg`],
     description: "Native macOS Electron application bundle with Dock badge, menu tray, and auto-connect to Vercel portal.",
   },
   {
@@ -228,6 +231,7 @@ const INSTALLER_CATALOG = [
     mime: "application/vnd.debian.binary-package",
     fallbackSize: "Debian Package",
     defaultFilename: (v) => `CuraTech-Pharmacy-${v}-amd64.deb`,
+    candidateFilenames: (v) => [`CuraTech-Pharmacy-${v}-amd64.deb`, `CuraTech-Pharmacy-${v}-x64.deb`],
     description: "Native Debian package with desktop entry and system tray integration for Ubuntu/Debian workstations.",
   },
   {
@@ -238,6 +242,7 @@ const INSTALLER_CATALOG = [
     mime: "application/x-rpm",
     fallbackSize: "RPM Package",
     defaultFilename: (v) => `CuraTech-Pharmacy-${v}-x86_64.rpm`,
+    candidateFilenames: (v) => [`CuraTech-Pharmacy-${v}-x86_64.rpm`, `CuraTech-Pharmacy-${v}-x64.rpm`],
     description: "Native RPM package built for Fedora, Rocky Linux, and RHEL systems.",
   },
   {
@@ -248,6 +253,7 @@ const INSTALLER_CATALOG = [
     mime: "application/vnd.android.package-archive",
     fallbackSize: "Android APK",
     defaultFilename: (v) => `CuraTech-Pharmacy-v${v}.apk`,
+    candidateFilenames: (v) => [`CuraTech-Pharmacy-v${v}.apk`, `CuraTech-v${v}.apk`, `CuraTech-Pharmacy.apk`],
     description: "Native Android APK compiled with Capacitor sharing the exact Firebase & Vercel backend logic.",
   },
 ];
@@ -334,6 +340,30 @@ export async function getDesktopReleases(originUrl = DEFAULT_VERCEL_URL) {
           description: spec.description,
           actionType: "installer",
         };
+      }
+
+      // 2. Check Vercel public/downloads/ static Edge CDN URL directly if hosted remotely
+      if (cleanOrigin && /^https?:\/\//i.test(cleanOrigin)) {
+        const candidates = spec.candidateFilenames ? spec.candidateFilenames(version) : [defaultName];
+        for (const candidate of candidates) {
+          const publicStaticUrl = `${cleanOrigin}/downloads/${encodeURIComponent(candidate)}`;
+          const staticHead = await checkRemoteHead(publicStaticUrl);
+          if (staticHead && staticHead.size >= 1024) {
+            return {
+              id: spec.id,
+              platform: spec.platform,
+              badge: spec.badge,
+              size: formatSize(staticHead.size, spec.fallbackSize),
+              filename: candidate,
+              downloadUrl: `/downloads/${encodeURIComponent(candidate)}`,
+              mime: spec.mime,
+              ready: true,
+              source: "vercel-public",
+              description: spec.description,
+              actionType: "installer",
+            };
+          }
+        }
       }
 
       // 2. Check configured CDN / Vercel Blob base URL
