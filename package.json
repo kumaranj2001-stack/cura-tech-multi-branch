@@ -1,6 +1,7 @@
 {
   "name": "curatech-pharmacy",
   "description": "CuraTech Pharmacy Management System",
+  "homepage": "https://cura-tech-multi-branch.vercel.app",
   "author": "CuraTech Pharmacy",
   "private": true,
   "version": "1.0.0",
@@ -18,6 +19,7 @@
     "release:upload": "node scripts/upload-blob-releases.mjs"
   },
   "dependencies": {
+    "@vercel/blob": "^2.9.0",
     "clsx": "2.1.1",
     "firebase": "^12.18.0",
     "html-to-image": "^1.11.13",

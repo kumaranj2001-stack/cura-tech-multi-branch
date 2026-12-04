@@ -49,8 +49,8 @@ export default async function handler(req, res) {
   }
 
   if (action === "desktop-releases" && req.method === "GET") {
-    const data = await getDesktopReleases(origin);
-    return res.status(200).json({ success: true, ...data });
+    const { _internalBlobs, ...publicReleases } = await getDesktopReleases(origin);
+    return res.status(200).json({ success: true, ...publicReleases });
   }
 
   if (action === "download" && req.method === "GET") {

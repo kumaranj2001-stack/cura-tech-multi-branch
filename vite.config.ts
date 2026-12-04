@@ -849,9 +849,9 @@ function grnIntelligentParserPlugin(): Plugin {
         if (url.pathname === "/api/support/desktop-releases" && req.method === "GET") {
           const { getDesktopReleases } = await import("./server/supportHandler.mjs");
           const origin = url.searchParams.get("origin") || `http://${req.headers.host || "localhost:5173"}`;
-          const releases = await getDesktopReleases(origin);
+          const { _internalBlobs, ...publicReleases } = await getDesktopReleases(origin);
           res.setHeader("Content-Type", "application/json");
-          res.end(JSON.stringify({ success: true, ...releases }));
+          res.end(JSON.stringify({ success: true, ...publicReleases }));
           return;
         }
 

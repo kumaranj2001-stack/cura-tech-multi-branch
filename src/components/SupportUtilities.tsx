@@ -699,16 +699,27 @@ export const SupportUtilities: React.FC = () => {
     setBinaryAlert(null);
     setDesktopOpen(true);
     setDesktopLoading(true);
-    const activeOrigin = window.location.hostname.includes("vercel.app") ? window.location.origin : DEFAULT_VERCEL_URL;
+    const currentHrefOrigin =
+      typeof window !== "undefined" && /^https?:$/i.test(window.location.protocol)
+        ? window.location.origin
+        : DEFAULT_VERCEL_URL;
+    const activeOrigin = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1"
+      ? DEFAULT_VERCEL_URL
+      : currentHrefOrigin;
     setPortalUrl(activeOrigin);
     try {
-      const res = await fetch(`/api/support/desktop-releases?origin=${encodeURIComponent(activeOrigin)}`);
+      const res = await fetch(`/api/support/desktop-releases?origin=${encodeURIComponent(currentHrefOrigin)}`);
       if (res.ok && res.headers.get("content-type")?.includes("application/json")) {
         const json = await res.json();
         if (Array.isArray(json.releases) && json.releases.length > 0) {
           if (json.appUrl) setPortalUrl(json.appUrl);
           const resolved = await probeStaticPublicDownloads(json.releases);
           setDesktopReleases(resolved);
+          if (json.blobConfigured === false && resolved.every((r) => r.actionType !== "installer" || !r.ready)) {
+            setBinaryAlert(
+              "Vercel Blob storage credentials (BLOB_READ_WRITE_TOKEN) are not configured on this server deployment yet. Link your Blob Store in Vercel Project Settings -> Environment Variables and redeploy."
+            );
+          }
           setDesktopLoading(false);
           return;
         }

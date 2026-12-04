@@ -33,6 +33,24 @@ function computeSha256(filePath) {
   });
 }
 
+async function putWithStoreAccess(putFn, pathname, bodyOrFactory, options) {
+  const preferred = (process.env.BLOB_ACCESS || "").trim().toLowerCase() === "public" ? "public" : "private";
+  const alternate = preferred === "private" ? "public" : "private";
+  try {
+    const body = typeof bodyOrFactory === "function" ? bodyOrFactory() : bodyOrFactory;
+    const res = await putFn(pathname, body, { ...options, access: preferred });
+    return { res, access: preferred };
+  } catch (err) {
+    const msg = String(err?.message || "");
+    if (err?.name === "BlobAccessError" || /private store|public store|access/i.test(msg)) {
+      const body = typeof bodyOrFactory === "function" ? bodyOrFactory() : bodyOrFactory;
+      const res = await putFn(pathname, body, { ...options, access: alternate });
+      return { res, access: alternate };
+    }
+    throw err;
+  }
+}
+
 async function main() {
   const sourceDir = path.resolve(process.cwd(), process.argv[2] || "all-releases");
   const { token } = getSealedVercelBlobCredentials();
@@ -68,6 +86,7 @@ async function main() {
     process.exit(1);
   }
 
+  let storeAccess = "private";
   const uploadedArtifacts = [];
   for (const filename of files) {
     const fullPath = path.join(sourceDir, filename);
@@ -78,15 +97,19 @@ async function main() {
     const pathname = `releases/${filename}`;
 
     // Use stream + multipart for large compiled desktop/Android binaries
-    const fileStream = fs.createReadStream(fullPath);
-    const res = await put(pathname, fileStream, {
-      token,
-      access: "public",
-      contentType,
-      addRandomSuffix: false,
-      allowOverwrite: true,
-      multipart: stat.size > 10 * 1024 * 1024,
-    });
+    const { res, access } = await putWithStoreAccess(
+      put,
+      pathname,
+      () => fs.createReadStream(fullPath),
+      {
+        token,
+        contentType,
+        addRandomSuffix: false,
+        allowOverwrite: true,
+        multipart: stat.size > 10 * 1024 * 1024,
+      }
+    );
+    storeAccess = access;
 
     uploadedArtifacts.push({
       filename,
@@ -95,23 +118,24 @@ async function main() {
       size: stat.size,
       sha256,
       contentType,
+      access,
     });
 
-    console.log(`[Blob Upload] Uploaded ${pathname} (${(stat.size / (1024 * 1024)).toFixed(2)} MB)`);
+    console.log(`[Blob Upload] Uploaded ${pathname} (${(stat.size / (1024 * 1024)).toFixed(2)} MB, ${access})`);
   }
 
   const manifest = {
     appName: "CuraTech Pharmacy Native Suite",
     version: process.env.RELEASE_VERSION || "1.0.0",
     generatedAt: new Date().toISOString(),
+    access: storeAccess,
     store: config.vercelBlob.maskedStoreId,
     artifacts: uploadedArtifacts,
   };
 
   const manifestJson = JSON.stringify(manifest, null, 2);
-  await put("releases/manifest.json", manifestJson, {
+  await putWithStoreAccess(put, "releases/manifest.json", manifestJson, {
     token,
-    access: "public",
     contentType: "application/json; charset=utf-8",
     addRandomSuffix: false,
     allowOverwrite: true,

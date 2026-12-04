@@ -60,7 +60,6 @@ linux:
   category: Office
   maintainer: CuraTech Support <support@curatechpharma.com>
   vendor: CuraTech Pharmacy
-  homepage: https://cura-tech-multi-branch.vercel.app
   synopsis: CuraTech Pharmacy Management System
   description: Complete pharmacy ERP for billing, inventory, GRN, multi-branch operations, and GST compliance.
   desktop:

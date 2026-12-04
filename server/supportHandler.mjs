@@ -345,6 +345,30 @@ function pickPreferredBlobAsset(blobFiles, spec) {
   return candidates[0];
 }
 
+async function createPresignedBlobDownloadUrl(pathname) {
+  const { token } = getSealedVercelBlobCredentials();
+  if (!token || !pathname) return "";
+  try {
+    const { issueSignedToken, presignUrl } = await import("@vercel/blob");
+    const validUntil = Date.now() + 15 * 60 * 1000;
+    const signed = await issueSignedToken({
+      token,
+      pathname,
+      operations: ["get", "head"],
+      validUntil,
+    });
+    const { presignedUrl } = await presignUrl(signed, {
+      operation: "get",
+      pathname,
+      access: "private",
+      validUntil,
+    });
+    return presignedUrl || "";
+  } catch {
+    return "";
+  }
+}
+
 export async function getDesktopReleases(originUrl = DEFAULT_VERCEL_URL) {
   const cleanOrigin = String(originUrl || DEFAULT_VERCEL_URL).replace(/\/+$/, "");
   const vercelUrl = cleanOrigin.includes("vercel.app") ? cleanOrigin : DEFAULT_VERCEL_URL;
@@ -405,13 +429,18 @@ export async function getDesktopReleases(originUrl = DEFAULT_VERCEL_URL) {
       const blobMatch = pickPreferredBlobAsset(blobFiles, spec);
       if (blobMatch) {
         const blobName = path.posix.basename(String(blobMatch.pathname || defaultName));
+        const rawUrl = String(blobMatch.downloadUrl || blobMatch.url || "");
+        const isPrivate = rawUrl.includes(".private.blob.vercel-storage.com");
         return {
           id: spec.id,
           platform: spec.platform,
           badge: spec.badge,
           size: formatSize(blobMatch.size, spec.fallbackSize),
           filename: blobName,
-          downloadUrl: blobMatch.downloadUrl || blobMatch.url,
+          downloadUrl: `/api/support/download?platform=${encodeURIComponent(spec.id)}`,
+          _blobPathname: blobMatch.pathname,
+          _blobRawUrl: rawUrl,
+          _isPrivateBlob: isPrivate,
           mime: spec.mime,
           ready: true,
           source: "vercel-blob",
@@ -502,25 +531,38 @@ export async function getDesktopReleases(originUrl = DEFAULT_VERCEL_URL) {
     })
   );
 
+  const sanitizedReleases = [
+    ...installerItems.map(({ _blobPathname, _blobRawUrl, _isPrivateBlob, ...pub }) => pub),
+    {
+      id: "pwa-browser",
+      platform: "Web / iOS Safari / Chrome App",
+      badge: "Vercel Live",
+      size: "Instant Launch",
+      downloadUrl: vercelUrl,
+      ready: true,
+      description: "Access CuraTech directly at your Vercel link on any device, or install as an iOS Home Screen / Desktop PWA.",
+      actionType: "pwa",
+    },
+  ];
+
   return {
     appName: "CuraTech Pharmacy Native Suite",
     version,
     releaseTag,
     updatedAt: "2026-12-04",
     appUrl: vercelUrl,
-    releases: [
-      ...installerItems,
-      {
-        id: "pwa-browser",
-        platform: "Web / iOS Safari / Chrome App",
-        badge: "Vercel Live",
-        size: "Instant Launch",
-        downloadUrl: vercelUrl,
-        ready: true,
-        description: "Access CuraTech directly at your Vercel link on any device, or install as an iOS Home Screen / Desktop PWA.",
-        actionType: "pwa",
-      },
-    ],
+    blobConfigured: Boolean(config.vercelBlob?.isConfigured),
+    _internalBlobs: installerItems.reduce((acc, it) => {
+      if (it._blobPathname || it._blobRawUrl) {
+        acc[it.id] = {
+          pathname: it._blobPathname || "",
+          rawUrl: it._blobRawUrl || "",
+          isPrivate: Boolean(it._isPrivateBlob),
+        };
+      }
+      return acc;
+    }, {}),
+    releases: sanitizedReleases,
   };
 }
 
@@ -536,10 +578,29 @@ export async function resolveDirectInstaller(platformId = "", originUrl = DEFAUL
         : `Unknown platform target "${platformId}".`,
     };
   }
+
+  let finalDownloadUrl = item.downloadUrl;
+  if (item.source === "vercel-blob") {
+    const blobMeta = catalogData._internalBlobs?.[platformId];
+    if (blobMeta?.isPrivate && blobMeta.pathname) {
+      const signed = await createPresignedBlobDownloadUrl(blobMeta.pathname);
+      if (!signed) {
+        return {
+          ready: false,
+          filename: item.filename,
+          error: "Unable to sign private Blob download URL. Verify BLOB_READ_WRITE_TOKEN in server environment.",
+        };
+      }
+      finalDownloadUrl = signed;
+    } else if (blobMeta?.rawUrl) {
+      finalDownloadUrl = blobMeta.rawUrl;
+    }
+  }
+
   return {
     ready: true,
     filename: item.filename,
-    downloadUrl: item.downloadUrl,
+    downloadUrl: finalDownloadUrl,
     localPath: item.localPath || null,
     mime: item.mime || "application/octet-stream",
     source: item.source,

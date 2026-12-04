@@ -1968,8 +1968,8 @@ const server = http.createServer(async (req, res) => {
     const reqProto = req.headers["x-forwarded-proto"] || "http";
     const reqHost = req.headers.host || `localhost:${PORT}`;
     const origin = url.searchParams.get("origin") || `${reqProto}://${reqHost}`;
-    const releases = await getDesktopReleases(origin);
-    return sendJson(res, 200, { success: true, ...releases }, req);
+    const { _internalBlobs, ...publicReleases } = await getDesktopReleases(origin);
+    return sendJson(res, 200, { success: true, ...publicReleases }, req);
   }
 
   if (req.method === "GET" && url.pathname === "/api/support/download") {
