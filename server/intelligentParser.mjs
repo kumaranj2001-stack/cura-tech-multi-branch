@@ -1,5 +1,5 @@
 import * as XLSX from "xlsx";
-import { config } from "./config.mjs";
+import { config, getSealedOpenRouterKey } from "./config.mjs";
 import { openRouterCircuitBreaker, retryWithBackoff } from "./securityMiddleware.mjs";
 
 export const PRIMARY_MODEL = "google/gemini-2.5-flash";
@@ -265,12 +265,11 @@ export async function parseInvoiceDocument({
   mimeType = "application/pdf",
   existingMedicines = [],
   existingSuppliers = [],
-  apiKey,
   model = PRIMARY_MODEL,
 }) {
-  const effectiveKey = apiKey || config.openRouter.apiKey;
+  const effectiveKey = getSealedOpenRouterKey();
   if (!effectiveKey) {
-    throw new Error("OpenRouter API key is not configured. Please set OPENROUTER_API_KEY in the server environment (.env).");
+    throw new Error("Server AI integration is not configured.");
   }
   const isPdf = fileName.toLowerCase().endsWith(".pdf") || mimeType === "application/pdf";
   const isExcel =

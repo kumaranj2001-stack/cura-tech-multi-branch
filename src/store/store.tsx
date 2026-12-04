@@ -15,11 +15,12 @@ import type { AppData, AuditLog, Branch, Doctor, FeatureFlags, GRN, Invoice, Med
 import { DEFAULT_CUSTOM_STAFF_LIMITS, DEFAULT_FEATURE_FLAGS, DEFAULT_STAFF_PLAN, isStaffPlanTier, planAllowsMultiBranch, getAuditRetentionMs } from "./types";
 
 const DATA_KEY = "curatech_pharma_data_v3";
-const LEGACY_DATA_KEY = "guru_pharma_data_v3";
 const SESSION_KEY = "curatech_pharma_session_v3";
-const LEGACY_SESSION_KEY = "guru_pharma_session_v3";
 const BRANCH_SESSION_KEY = "curatech_pharma_session_branch_v3";
-const LEGACY_BRANCH_SESSION_KEY = "guru_pharma_session_branch_v3";
+
+function sanitizeSessionUser(user: User): User {
+  return { ...user, password: "" };
+}
 
 const COLLECTIONS = {
   branches: "gp_branches",
@@ -47,71 +48,13 @@ const starterBranch: Branch = {
   createdAt: new Date().toISOString(),
 };
 
-const defaultUsers: User[] = [
-  {
-    id: "u_developer",
-    username: "curatech",
-    password: "kumaran",
-    name: "Developer",
-    role: "developer",
-    active: true,
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: "u_super",
-    username: "super",
-    password: "admin",
-    name: "Super Admin",
-    role: "superadmin",
-    active: true,
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: "u_admin",
-    username: "kumaran",
-    password: "kumaranjkms",
-    name: "Kumaran (Admin)",
-    role: "admin",
-    branchId: "br_main",
-    active: true,
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: "u_staff",
-    username: "staff123",
-    password: "kumaranjk",
-    name: "Pharmacy Staff",
-    role: "staff",
-    branchId: "br_main",
-    active: true,
-    createdAt: new Date().toISOString(),
-  },
-];
+/* No hardcoded credentials or sample medical records are shipped in client bundles.
+   Real accounts and operational records load exclusively from Cloud Firestore. */
+const defaultUsers: User[] = [];
 
-const defaultDoctors: Doctor[] = [
-  {
-    id: "doc_1",
-    name: "Dr. Arvind Sharma",
-    hospital: "Apollo Multispecialty Hospital",
-    hospitalAddress: "Plot 14, Health City, Main Road",
-    phone: "9876543210",
-    regNo: "MCI-48291",
-    branchId: "br_main",
-    createdAt: new Date().toISOString(),
-  },
-  {
-    id: "doc_2",
-    name: "Dr. Priya Nair",
-    hospital: "Fortis City Clinic",
-    hospitalAddress: "Sector 5, Medical Enclave",
-    phone: "9811223344",
-    regNo: "MCI-73910",
-    branchId: "br_main",
-    createdAt: new Date().toISOString(),
-  },
-];
+const defaultDoctors: Doctor[] = [];
 
-/* Clean start: one branch, the four role accounts, zero business data */
+/* Clean start: one starter branch, zero embedded credentials or sample business data */
 const seedData = (): AppData => ({
   branches: [starterBranch],
   users: defaultUsers,
@@ -134,7 +77,7 @@ type FirestoreSlices = Record<EntityKey, unknown[]>;
 
 function getLocalData(): AppData | null {
   try {
-    const raw = localStorage.getItem(DATA_KEY) || localStorage.getItem(LEGACY_DATA_KEY);
+    const raw = localStorage.getItem(DATA_KEY);
     if (raw) return JSON.parse(raw) as AppData;
   } catch {}
   return null;
@@ -152,7 +95,7 @@ function ensureDefaults(data: AppData): AppData {
     users: [...(data.users || [])],
     medicines: [...(data.medicines || [])],
     patients: [...(data.patients || [])],
-    doctors: [...(data.doctors || defaultDoctors)].map((d) => (d.branchId ? d : { ...d, branchId: starterBranch.id })),
+    doctors: [...(data.doctors || [])].map((d) => (d.branchId ? d : { ...d, branchId: starterBranch.id })),
     invoices: [...(data.invoices || [])],
     suppliers: [...(data.suppliers || [])],
     grns: [...(data.grns || [])],
@@ -163,27 +106,8 @@ function ensureDefaults(data: AppData): AppData {
 
   if (!next.branches.find((b) => b.id === starterBranch.id)) next.branches.unshift(starterBranch);
 
-  if (!next.users || next.users.length === 0) {
-    next.users = [...defaultUsers];
-  } else {
-    // Preserve at least one developer account so developer access is never permanently locked out
-    const hasDeveloper = next.users.some((u) => u.role === "developer" || u.username === "curatech" || u.username === "guru");
-    if (!hasDeveloper) {
-      const devAccount = defaultUsers.find((u) => u.role === "developer") || {
-        id: "u_developer",
-        name: "Developer",
-        username: "curatech",
-        password: "dev",
-        role: "developer" as const,
-        active: true,
-        createdAt: new Date().toISOString(),
-      };
-      next.users.unshift(devAccount);
-    }
-  }
-
-  // Developer role safeguard (preserves developer privileges while respecting custom name & password edits)
-  const devUser = next.users.find((u) => u.username === "curatech" || u.username === "guru");
+  // Developer role safeguard for primary account
+  const devUser = next.users.find((u) => u.username === "curatech");
   if (devUser && devUser.role !== "developer") {
     devUser.role = "developer";
   }
@@ -592,7 +516,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [fullData, setDataRaw] = useState<AppData>(() => initialData());
   const [currentUser, setCurrentUser] = useState<User | null>(() => {
     try {
-      const raw = sessionStorage.getItem(SESSION_KEY) || sessionStorage.getItem(LEGACY_SESSION_KEY);
+      const raw = sessionStorage.getItem(SESSION_KEY);
       return raw ? (JSON.parse(raw) as User) : null;
     } catch {
       return null;
@@ -602,7 +526,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   actingRoleRef.current = currentUser?.role;
   const [currentBranch, setCurrentBranch] = useState<Branch | null>(() => {
     try {
-      const raw = sessionStorage.getItem(BRANCH_SESSION_KEY) || sessionStorage.getItem(LEGACY_BRANCH_SESSION_KEY);
+      const raw = sessionStorage.getItem(BRANCH_SESSION_KEY);
       return raw ? (JSON.parse(raw) as Branch) : null;
     } catch {
       return null;
@@ -967,8 +891,9 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (!user.active) return { ok: false, message: "Account is deactivated. Contact admin." };
     if (user.password !== password) return { ok: false, message: "Incorrect password" };
 
-    sessionStorage.setItem(SESSION_KEY, JSON.stringify(user));
-    setCurrentUser(user);
+    const safeSessionUser = sanitizeSessionUser(user);
+    sessionStorage.setItem(SESSION_KEY, JSON.stringify(safeSessionUser));
+    setCurrentUser(safeSessionUser);
 
     if (user.role !== "developer" && user.role !== "superadmin") {
       const branch = user.branchId ? fullDataRef.current.branches.find((b) => b.id === user.branchId) : undefined;
@@ -1376,9 +1301,10 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return;
     }
 
-    if (stableStringify(latestUser) !== stableStringify(currentUser)) {
-      setCurrentUser(latestUser);
-      sessionStorage.setItem(SESSION_KEY, JSON.stringify(latestUser));
+    const safeLatestUser = sanitizeSessionUser(latestUser);
+    if (stableStringify(safeLatestUser) !== stableStringify(currentUser)) {
+      setCurrentUser(safeLatestUser);
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify(safeLatestUser));
     }
 
     if (latestUser.role !== "developer" && latestUser.role !== "superadmin") {
@@ -1401,15 +1327,7 @@ export const StoreProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   }, [currentUser, currentBranch, fullData.users, fullData.branches]);
 
-  // One-time cleanup: remove the legacy "jk" test super-admin (requested removal).
-  // Runs once per device; the resulting sync deletes the record from Firebase too.
-  useEffect(() => {
-    if (localStorage.getItem("gp_removed_jk")) return;
-    localStorage.setItem("gp_removed_jk", "1");
-    if (fullDataRef.current.users.some((u) => u.username === "jk")) {
-      setData((d) => ({ ...d, users: d.users.filter((u) => u.username !== "jk") }));
-    }
-  }, [setData]);
+  // Removed legacy test-user migration snippet — user directory is managed exclusively in Firestore.
 
   const value = useMemo<StoreCtx>(() => ({
     data,

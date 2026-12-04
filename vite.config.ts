@@ -16,37 +16,38 @@ function grnIntelligentParserPlugin(): Plugin {
         const url = new URL(req.url || "", "http://localhost");
 
         if ((url.pathname === "/api/health" || url.pathname === "/api/metrics") && req.method === "GET") {
-          const os = await import("node:os");
-          const mem = process.memoryUsage();
-          const totalMem = os.totalmem();
-          const freeMem = os.freemem();
-          const cpuUsage = process.cpuUsage();
+          const { getSafeIntegrationStatus } = await import("./server/config.mjs");
           res.setHeader("Content-Type", "application/json");
           res.end(
             JSON.stringify({
               status: "ok",
-              service: "CuraTech Pharma GRN Document Parsing (Vite Middleware)",
+              service: "CuraTech Pharmacy Backend (Dev Middleware)",
               uptimeSeconds: Math.round(process.uptime()),
-              pid: process.pid,
-              system: {
-                cpuCores: os.cpus().length,
-                loadAvg: os.loadavg(),
-                totalMemoryMB: Math.round(totalMem / (1024 * 1024)),
-                freeMemoryMB: Math.round(freeMem / (1024 * 1024)),
-                freeMemoryPercent: Math.round((freeMem / totalMem) * 100),
-              },
-              memory: {
-                rssMB: Math.round((mem.rss / (1024 * 1024)) * 100) / 100,
-                heapTotalMB: Math.round((mem.heapTotal / (1024 * 1024)) * 100) / 100,
-                heapUsedMB: Math.round((mem.heapUsed / (1024 * 1024)) * 100) / 100,
-              },
-              cpu: {
-                userMicroseconds: cpuUsage.user,
-                systemMicroseconds: cpuUsage.system,
-              },
+              integrations: getSafeIntegrationStatus(),
               timestamp: new Date().toISOString(),
             })
           );
+          return;
+        }
+
+        if (url.pathname === "/api/ai/chat" && req.method === "POST") {
+          let body = "";
+          req.on("data", (chunk) => {
+            body += chunk;
+          });
+          req.on("end", async () => {
+            try {
+              const payload = JSON.parse(body || "{}");
+              const { proxyOpenRouterChat } = await import("./server/aiProxyHandler.mjs");
+              const result = await proxyOpenRouterChat(payload);
+              res.setHeader("Content-Type", "application/json");
+              res.end(JSON.stringify({ success: true, ...result }));
+            } catch (err) {
+              res.statusCode = err && typeof err === "object" && "statusCode" in err ? Number(err.statusCode) || 500 : 500;
+              res.setHeader("Content-Type", "application/json");
+              res.end(JSON.stringify({ success: false, error: "AI request failed." }));
+            }
+          });
           return;
         }
 
@@ -65,7 +66,6 @@ function grnIntelligentParserPlugin(): Plugin {
                 mimeType,
                 existingMedicines = [],
                 existingSuppliers = [],
-                apiKey,
               } = payload;
 
               if (!fileData) {
@@ -84,7 +84,6 @@ function grnIntelligentParserPlugin(): Plugin {
                 mimeType: mimeType || "application/pdf",
                 existingMedicines,
                 existingSuppliers,
-                apiKey,
               });
 
               res.setHeader("Content-Type", "application/json");

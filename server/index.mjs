@@ -20,18 +20,15 @@ import {
   buildDesktopLauncherFile,
   computeGstFilingSummary,
 } from "./supportHandler.mjs";
-import { db, COLLECTIONS, firebaseConfig } from "./firebase.mjs";
+import { db, COLLECTIONS } from "./firebase.mjs";
 import { collection, doc, getDoc, getDocs, setDoc, deleteDoc, writeBatch } from "firebase/firestore";
 import {
   getOrCreateTraceId,
   enforceRateLimit,
   rateLimiter,
   idempotencyManager,
-  openRouterCircuitBreaker,
   sanitizeInput,
-  retryWithBackoff,
   sendCompressedJson,
-  RATE_LIMIT_TIERS,
   hashPassword,
   verifyPassword,
   isValidDocumentId,
@@ -41,7 +38,8 @@ import {
   formatSafeError,
   getSafeCorsOrigin,
 } from "./securityMiddleware.mjs";
-import { config } from "./config.mjs";
+import { getSafeIntegrationStatus } from "./config.mjs";
+import { proxyOpenRouterChat } from "./aiProxyHandler.mjs";
 
 const PORT = process.env.PORT || 3001;
 
@@ -166,113 +164,42 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // Health check with active CPU, memory, uptime, database monitoring, and security observability
+  // Minimal health check (no internal PID, memory, or Firebase project details exposed)
   if (req.method === "GET" && (url.pathname === "/api/health" || url.pathname === "/")) {
-    const mem = process.memoryUsage();
-    const totalMem = os.totalmem();
-    const freeMem = os.freemem();
-    const cpuUsage = process.cpuUsage();
     return sendJson(res, 200, {
       status: "ok",
-      service: "CuraTech Pharma GRN Document Parsing Backend",
+      service: "CuraTech Pharmacy Backend",
       version: "1.0.0",
       traceId,
-      process: {
-        pid: process.pid,
-        uptimeSeconds: Math.round(process.uptime()),
-        nodeVersion: process.version,
-        platform: process.platform,
-        arch: process.arch,
-      },
-      system: {
-        cpuCores: os.cpus().length,
-        loadAvg: os.loadavg(),
-        totalMemoryMB: Math.round(totalMem / (1024 * 1024)),
-        freeMemoryMB: Math.round(freeMem / (1024 * 1024)),
-        freeMemoryPercent: Math.round((freeMem / totalMem) * 100),
-      },
-      memory: {
-        rssMB: Math.round((mem.rss / (1024 * 1024)) * 100) / 100,
-        heapTotalMB: Math.round((mem.heapTotal / (1024 * 1024)) * 100) / 100,
-        heapUsedMB: Math.round((mem.heapUsed / (1024 * 1024)) * 100) / 100,
-        externalMB: Math.round((mem.external / (1024 * 1024)) * 100) / 100,
-      },
-      cpu: {
-        userMicroseconds: cpuUsage.user,
-        systemMicroseconds: cpuUsage.system,
-      },
-      security: {
-        rateLimiter: {
-          activeBuckets: rateLimiter.buckets.size,
-          tiers: RATE_LIMIT_TIERS,
-        },
-        idempotency: {
-          cachedEntries: idempotencyManager.cache.size,
-          ttlMs: idempotencyManager.ttlMs,
-        },
-        circuitBreakers: {
-          openRouter: openRouterCircuitBreaker.getStatus(),
-        },
-      },
-      firebase: {
-        projectId: firebaseConfig.projectId,
-        authDomain: firebaseConfig.authDomain,
-        storageBucket: firebaseConfig.storageBucket,
-        status: "connected",
-      },
+      integrations: getSafeIntegrationStatus(),
       timestamp: new Date().toISOString(),
     }, req);
   }
 
-  // Active Metrics endpoint with security & resilience tracking
+  // Minimal uptime metrics endpoint
   if (req.method === "GET" && url.pathname === "/api/metrics") {
-    const mem = process.memoryUsage();
-    const totalMem = os.totalmem();
-    const freeMem = os.freemem();
     return sendJson(res, 200, {
       success: true,
       timestamp: new Date().toISOString(),
       traceId,
       uptimeSeconds: Math.round(process.uptime()),
-      pid: process.pid,
-      cpuCores: os.cpus().length,
-      loadAvg: os.loadavg(),
-      memory: {
-        rssBytes: mem.rss,
-        heapTotalBytes: mem.heapTotal,
-        heapUsedBytes: mem.heapUsed,
-        systemFreeBytes: freeMem,
-        systemTotalBytes: totalMem,
-      },
-      inMemoryMedicinesCount: getInMemoryMedicines ? getInMemoryMedicines().length : 0,
-      security: {
-        activeRateLimitBuckets: rateLimiter.buckets.size,
-        activeIdempotencyKeys: idempotencyManager.cache.size,
-        circuitBreakers: {
-          openRouter: openRouterCircuitBreaker.getStatus(),
-        },
-      },
+      integrations: getSafeIntegrationStatus(),
     }, req);
   }
 
-  // Live Firebase connection status
+  // Live Firebase connectivity check (omits project IDs and internal metadata payloads)
   if (req.method === "GET" && url.pathname === "/api/firebase/status") {
     try {
       const metaSnap = await getDoc(doc(db, COLLECTIONS.meta, "app"));
       return sendJson(res, 200, {
         success: true,
-        projectId: firebaseConfig.projectId,
-        connected: true,
-        metaExists: metaSnap.exists(),
-        data: metaSnap.exists() ? metaSnap.data() : null,
-      });
-    } catch (err) {
+        connected: Boolean(metaSnap.exists()),
+      }, req);
+    } catch {
       return sendJson(res, 500, {
         success: false,
-        projectId: firebaseConfig.projectId,
         connected: false,
-        error: err.message,
-      });
+      }, req);
     }
   }
 
@@ -300,7 +227,6 @@ const server = http.createServer(async (req, res) => {
           mimeType,
           existingMedicines = [],
           existingSuppliers = [],
-          apiKey,
         } = payload;
 
         if (!fileData) {
@@ -316,22 +242,17 @@ const server = http.createServer(async (req, res) => {
           mimeType: mimeType || "application/pdf",
           existingMedicines,
           existingSuppliers,
-          apiKey,
         });
 
         return sendJson(res, 200, result, req);
       } catch (err) {
-        console.error("[Backend Server Error]", err);
-        return sendJson(res, 500, {
-          success: false,
-          error: err.message || "Failed to process document",
-        }, req);
+        return sendError(res, 500, err, req);
       }
     });
     return;
   }
 
-  // Secure AI Chat & Completion Proxy Endpoint (never expose API keys on client)
+  // Secure AI Chat & Completion Proxy Endpoint (keys stay sealed inside server/config.mjs)
   if (req.method === "POST" && url.pathname === "/api/ai/chat") {
     let body = "";
     req.on("data", (chunk) => {
@@ -342,54 +263,11 @@ const server = http.createServer(async (req, res) => {
     req.on("end", async () => {
       try {
         if (!body) return sendJson(res, 400, { success: false, error: "Empty request body" }, req);
-        const payload = sanitizeInput(JSON.parse(body));
-        const {
-          model = "google/gemini-2.5-flash",
-          messages = [],
-          max_tokens = 4000,
-          temperature = 0.1,
-          apiKey: clientApiKey,
-        } = payload;
-
-        const effectiveKey = clientApiKey || config.openRouter.apiKey;
-        if (!effectiveKey) {
-          return sendJson(res, 503, {
-            success: false,
-            error: "Backend AI proxy not configured with OPENROUTER_API_KEY",
-          }, req);
-        }
-
-        const result = await openRouterCircuitBreaker.execute(async () => {
-          return retryWithBackoff(async () => {
-            const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 45000);
-            try {
-              const resp = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-                method: "POST",
-                signal: controller.signal,
-                headers: {
-                  Authorization: `Bearer ${effectiveKey}`,
-                  "Content-Type": "application/json",
-                  "HTTP-Referer": process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : "https://cura-tech-multi-branch.vercel.app",
-                  "X-Title": "CuraTech Pharma AI Proxy",
-                },
-                body: JSON.stringify({ model, messages, max_tokens, temperature }),
-              });
-              if (!resp.ok) {
-                const t = await resp.text();
-                throw new Error(`OpenRouter (${resp.status}): ${t}`);
-              }
-              return await resp.json();
-            } finally {
-              clearTimeout(timeout);
-            }
-          }, 3, 500);
-        });
-
+        const payload = JSON.parse(body);
+        const result = await proxyOpenRouterChat(payload);
         return sendJson(res, 200, { success: true, ...result }, req);
       } catch (err) {
-        console.error("[AI Proxy Error]", err.message);
-        return sendJson(res, 500, { success: false, error: err.message }, req);
+        return sendError(res, err?.statusCode || 500, err, req);
       }
     });
     return;
@@ -1236,7 +1114,6 @@ const server = http.createServer(async (req, res) => {
           challengeId,
           expiresInSeconds: 300,
           message: "MFA 6-digit challenge code generated successfully",
-          hint: process.env.NODE_ENV === "production" ? undefined : `Demo verification code: ${code}`,
         }, req);
       } catch (err) {
         return sendJson(res, 500, { success: false, error: err.message }, req);
@@ -1330,7 +1207,6 @@ const server = http.createServer(async (req, res) => {
               challengeId: newChallengeId,
               userId: matched.id,
               message: "MFA challenge required. Please verify code.",
-              hint: process.env.NODE_ENV === "production" ? undefined : `Demo verification code: ${generatedCode}`,
             }, req);
           }
 

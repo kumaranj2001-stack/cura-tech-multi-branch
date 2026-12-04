@@ -1,10 +1,11 @@
 import { initializeApp, getApps, getApp } from "firebase/app";
 import { getFirestore, initializeFirestore } from "firebase/firestore";
-import { config } from "./config.mjs";
+import { config, getSealedFirebaseConfig } from "./config.mjs";
 
-export const firebaseConfig = config.firebase;
+const sealedFirebase = getSealedFirebaseConfig();
+export const isFirebaseConfigured = config.firebase.isConfigured;
 
-export const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+export const app = getApps().length > 0 ? getApp() : initializeApp(sealedFirebase);
 
 let firestoreInstance;
 try {

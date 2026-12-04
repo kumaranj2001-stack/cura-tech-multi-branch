@@ -2,8 +2,6 @@ import * as XLSX from "xlsx";
 import { parseImportFile } from "../utils/fileImport";
 import { validateBatchNumber } from "../utils/batchValidation";
 
-export const DEFAULT_OPENROUTER_KEY = "";
-
 export const PRIMARY_MODEL = "google/gemini-2.5-flash";
 export const FALLBACK_MODEL = "openai/gpt-4o-mini";
 
@@ -48,7 +46,6 @@ export interface ParseInvoiceOptions {
   file: File;
   existingMedicines?: Array<{ name: string; gst?: number }>;
   existingSuppliers?: Array<{ id: string; name: string }>;
-  apiKey?: string;
   onStatusChange?: (status: string) => void;
 }
 
@@ -118,19 +115,15 @@ function normalizeDateStr(dStr: unknown, isExpiry = false): string {
 }
 
 /**
- * Direct client-side fallback calling OpenRouter with multimodal LLM.
+ * Server-proxied AI completion helper (all API keys stay abstracted on the backend).
  */
-async function callOpenRouterDirectly(
+async function callBackendAiProxy(
   file: File,
   base64Data: string,
   existingMedicines: Array<{ name: string; gst?: number }> = [],
   existingSuppliers: Array<{ id: string; name: string }> = [],
-  apiKey: string = DEFAULT_OPENROUTER_KEY,
   onStatusChange?: (status: string) => void
 ): Promise<ExtractedGrnInvoice> {
-  if (!apiKey) {
-    throw new Error("Direct client LLM requires an explicit user API key; routing to backend service.");
-  }
   const isPdf = file.name.toLowerCase().endsWith(".pdf") || file.type === "application/pdf";
   const isExcel =
     file.name.toLowerCase().endsWith(".xlsx") ||
@@ -246,51 +239,12 @@ Output STRICTLY valid JSON:
   "items": [...]
 }`;
 
-  onStatusChange?.("Querying multimodal LLM (Gemini 2.5 Flash via OpenRouter)...");
+  onStatusChange?.("Querying secure server AI proxy...");
 
   async function queryModel(modelName: string) {
-    // 1. Try secure backend AI proxy endpoint without exposing keys in client code
-    try {
-      const proxyRes = await fetch("/api/ai/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: modelName,
-          max_tokens: 4000,
-          temperature: 0.1,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userContent },
-          ],
-          apiKey: apiKey || undefined,
-        }),
-      });
-      if (proxyRes.ok) {
-        const json = await proxyRes.json();
-        if (json.choices?.[0]?.message?.content) {
-          return {
-            content: json.choices[0].message.content,
-            modelUsed: json.model || modelName,
-          };
-        }
-      }
-    } catch (proxyErr) {
-      console.warn("Backend AI proxy unavailable, trying fallback:", proxyErr);
-    }
-
-    // 2. Direct browser fallback only if explicit apiKey was supplied
-    if (!apiKey) {
-      throw new Error("Backend AI service is currently unavailable. Please verify backend server status.");
-    }
-
-    const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+    const proxyRes = await fetch("/api/ai/chat", {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        "HTTP-Referer": typeof window !== "undefined" ? window.location.origin : "https://cura-tech-multi-branch.vercel.app",
-        "X-Title": "CuraTech Pharma GRN Parser",
-      },
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         model: modelName,
         max_tokens: 4000,
@@ -302,14 +256,16 @@ Output STRICTLY valid JSON:
       }),
     });
 
-    if (!res.ok) {
-      const err = await res.text();
-      throw new Error(`OpenRouter (${res.status}): ${err}`);
+    if (!proxyRes.ok) {
+      throw new Error(`Backend AI proxy returned HTTP ${proxyRes.status}`);
     }
-    const data = await res.json();
+    const json = await proxyRes.json();
+    if (!json.choices?.[0]?.message?.content) {
+      throw new Error("Backend AI proxy returned an empty completion.");
+    }
     return {
-      content: data.choices?.[0]?.message?.content,
-      modelUsed: data.model || modelName,
+      content: json.choices[0].message.content,
+      modelUsed: json.model || modelName,
     };
   }
 
@@ -421,29 +377,30 @@ Output STRICTLY valid JSON:
 
 /**
  * Main parser function:
- * 1. Tries the backend API endpoint (`/api/parse-invoice`).
- * 2. If backend endpoint is unavailable, falls back to direct browser OpenRouter call.
- * 3. If offline/error, falls back to local heuristic parser.
+ * 1. Tries backend invoice parser endpoints (`/api/parse-invoice`).
+ * 2. Falls back to server AI proxy (`/api/ai/chat`).
+ * 3. If backend is offline/unconfigured, falls back to local heuristic parser.
  */
 export async function parseSupplierInvoice({
   file,
   existingMedicines = [],
   existingSuppliers = [],
-  apiKey = DEFAULT_OPENROUTER_KEY,
   onStatusChange,
 }: ParseInvoiceOptions): Promise<ExtractedGrnInvoice> {
   onStatusChange?.("Reading invoice document...");
   const base64Data = await fileToBase64(file);
 
-  // 1. Try backend API endpoints first (Vite proxy / middleware, or standalone backend on port 3001)
+  // 1. Try backend API endpoints first (Vercel Serverless / Vite middleware / local backend)
   const candidateEndpoints = [
     "/api/parse-invoice",
-    "http://localhost:3001/api/parse-invoice",
+    ...(typeof window !== "undefined" && (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")
+      ? ["http://localhost:3001/api/parse-invoice"]
+      : []),
   ];
 
   for (const endpoint of candidateEndpoints) {
     try {
-      onStatusChange?.(`Processing document via backend parser service (${endpoint})...`);
+      onStatusChange?.(`Processing document via backend parser service...`);
       const backendRes = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -453,7 +410,6 @@ export async function parseSupplierInvoice({
           mimeType: file.type || (file.name.endsWith(".pdf") ? "application/pdf" : "application/octet-stream"),
           existingMedicines,
           existingSuppliers,
-          apiKey,
         }),
       });
 
@@ -470,25 +426,24 @@ export async function parseSupplierInvoice({
         }
       }
     } catch {
-      // Continue to next endpoint or client-side fallback
+      // Continue to next endpoint or server AI proxy
     }
   }
 
-  // 2. Try direct client-side multimodal LLM call
+  // 2. Try server-proxied multimodal LLM call
   try {
-    onStatusChange?.("Processing document with Multimodal LLM (Gemini 2.5 Flash)...");
-    const result = await callOpenRouterDirectly(
+    onStatusChange?.("Processing document with server AI proxy...");
+    const result = await callBackendAiProxy(
       file,
       base64Data,
       existingMedicines,
       existingSuppliers,
-      apiKey,
       onStatusChange
     );
     onStatusChange?.("✓ Successfully extracted line items");
     return result;
   } catch (clientAiErr) {
-    console.error("Client AI parser failed:", clientAiErr);
+    console.warn("Server AI parser unavailable, using heuristic parser:", clientAiErr);
 
     // 3. Fallback to heuristic parser
     onStatusChange?.("AI parsing unavailable, falling back to local document engine...");

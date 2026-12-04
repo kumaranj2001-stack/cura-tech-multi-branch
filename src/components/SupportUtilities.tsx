@@ -717,7 +717,7 @@ export const SupportUtilities: React.FC = () => {
           setDesktopReleases(resolved);
           if (json.blobConfigured === false && resolved.every((r) => r.actionType !== "installer" || !r.ready)) {
             setBinaryAlert(
-              "Vercel Blob storage credentials (BLOB_READ_WRITE_TOKEN) are not configured on this server deployment yet. Link your Blob Store in Vercel Project Settings -> Environment Variables and redeploy."
+              "Cloud package storage is not configured on this server deployment yet. Ask your administrator to configure Vercel Blob storage credentials and redeploy."
             );
           }
           setDesktopLoading(false);
@@ -725,20 +725,7 @@ export const SupportUtilities: React.FC = () => {
         }
       }
     } catch {
-      // Fallback cleanly below
-    }
-
-    try {
-      const ghRes = await fetch("https://api.github.com/repos/kumaranj2001-stack/cura-tech-multi-branch/releases/latest");
-      if (ghRes.ok) {
-        const gh = await ghRes.json();
-        const resolved = await probeStaticPublicDownloads(buildFallbackNativeReleases(activeOrigin, gh.assets || []));
-        setDesktopReleases(resolved);
-        setDesktopLoading(false);
-        return;
-      }
-    } catch {
-      // Static fallback below
+      // Fall back to probing locally hosted static packages
     }
 
     const resolved = await probeStaticPublicDownloads(buildFallbackNativeReleases(activeOrigin));

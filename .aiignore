@@ -3,8 +3,11 @@ dist/
 dist-ssr/
 release/
 android/
+build/
 .git/
 package-lock.json
-public/app-icon-512.png
-public/icon-*.png
-build/icon.png
+public/*.png
+src/assets/
+*.png
+*.ico
+*.jpg

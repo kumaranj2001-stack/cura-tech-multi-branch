@@ -55,39 +55,82 @@ function resolveBlobStoreId() {
   return match ? `store_${match[1]}` : "";
 }
 
+function resolveOpenRouterKey() {
+  return (process.env.OPENROUTER_API_KEY || "").trim().replace(/^["']|["']$/g, "");
+}
+
+function resolveFirebaseSecrets() {
+  return {
+    apiKey: (process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || "").trim(),
+    authDomain: (process.env.FIREBASE_AUTH_DOMAIN || process.env.VITE_FIREBASE_AUTH_DOMAIN || "").trim(),
+    projectId: (process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || "").trim(),
+    storageBucket: (process.env.FIREBASE_STORAGE_BUCKET || process.env.VITE_FIREBASE_STORAGE_BUCKET || "").trim(),
+    messagingSenderId: (process.env.FIREBASE_MESSAGING_SENDER_ID || process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || "").trim(),
+    appId: (process.env.FIREBASE_APP_ID || process.env.VITE_FIREBASE_APP_ID || "").trim(),
+  };
+}
+
 const resolvedBlobStoreId = resolveBlobStoreId();
 const resolvedBlobToken = (process.env.BLOB_READ_WRITE_TOKEN || "").trim().replace(/^["']|["']$/g, "");
+const resolvedOpenRouterKey = resolveOpenRouterKey();
+const resolvedFirebase = resolveFirebaseSecrets();
 
-// Keep raw Blob credentials sealed in a server-only closure (excluded from JSON.stringify / Object.keys)
+// Keep all raw secrets sealed inside server-only closures (excluded from JSON.stringify / Object.keys)
 const _sealedSecrets = new WeakMap();
 
 export function getSealedVercelBlobCredentials() {
   return _sealedSecrets.get(config.vercelBlob) || { storeId: "", token: "" };
 }
 
-export const config = {
+export function getSealedOpenRouterKey() {
+  return _sealedSecrets.get(config.openRouter)?.apiKey || "";
+}
+
+export function getSealedFirebaseConfig() {
+  return _sealedSecrets.get(config.firebase) || {
+    apiKey: "",
+    authDomain: "",
+    projectId: "",
+    storageBucket: "",
+    messagingSenderId: "",
+    appId: "",
+  };
+}
+
+export function getSafeIntegrationStatus() {
+  return {
+    openRouterConfigured: config.openRouter.isConfigured,
+    vercelBlobConfigured: config.vercelBlob.isConfigured,
+    firebaseConfigured: config.firebase.isConfigured,
+  };
+}
+
+export const config = Object.freeze({
   port: parseInt(process.env.PORT || "3001", 10),
-  openRouter: {
-    apiKey: process.env.OPENROUTER_API_KEY || "",
-    isConfigured: Boolean(process.env.OPENROUTER_API_KEY),
-  },
-  vercelBlob: {
+  openRouter: Object.freeze({
+    isConfigured: Boolean(resolvedOpenRouterKey),
+    maskedKey: resolvedOpenRouterKey ? maskSecret(resolvedOpenRouterKey) : "",
+    endpoint: "https://openrouter.ai/api/v1/chat/completions",
+  }),
+  vercelBlob: Object.freeze({
     maskedStoreId: resolvedBlobStoreId ? maskSecret(resolvedBlobStoreId) : "",
     maskedToken: resolvedBlobToken ? maskSecret(resolvedBlobToken) : "",
     isConfigured: Boolean(resolvedBlobToken && resolvedBlobStoreId),
     apiEndpoint: "https://blob.vercel-storage.com",
-  },
-  firebase: {
-    apiKey: process.env.FIREBASE_API_KEY || process.env.VITE_FIREBASE_API_KEY || "",
-    authDomain: process.env.FIREBASE_AUTH_DOMAIN || process.env.VITE_FIREBASE_AUTH_DOMAIN || "",
-    projectId: process.env.FIREBASE_PROJECT_ID || process.env.VITE_FIREBASE_PROJECT_ID || "",
-    storageBucket: process.env.FIREBASE_STORAGE_BUCKET || process.env.VITE_FIREBASE_STORAGE_BUCKET || "",
-    messagingSenderId: process.env.FIREBASE_MESSAGING_SENDER_ID || process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || "",
-    appId: process.env.FIREBASE_APP_ID || process.env.VITE_FIREBASE_APP_ID || "",
-  },
-};
+  }),
+  firebase: Object.freeze({
+    isConfigured: Boolean(resolvedFirebase.apiKey && resolvedFirebase.projectId),
+    maskedApiKey: resolvedFirebase.apiKey ? maskSecret(resolvedFirebase.apiKey) : "",
+  }),
+});
 
 _sealedSecrets.set(config.vercelBlob, Object.freeze({
   storeId: resolvedBlobStoreId,
   token: resolvedBlobToken,
 }));
+
+_sealedSecrets.set(config.openRouter, Object.freeze({
+  apiKey: resolvedOpenRouterKey,
+}));
+
+_sealedSecrets.set(config.firebase, Object.freeze(resolvedFirebase));
