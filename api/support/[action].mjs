@@ -4,6 +4,7 @@ import {
   SUPPORT_KNOWLEDGE_BASE,
   queryKnowledgeBase,
   getDesktopReleases,
+  resolveDirectInstaller,
 } from "../../server/supportHandler.mjs";
 
 export default async function handler(req, res) {
@@ -50,6 +51,19 @@ export default async function handler(req, res) {
   if (action === "desktop-releases" && req.method === "GET") {
     const data = await getDesktopReleases(origin);
     return res.status(200).json({ success: true, ...data });
+  }
+
+  if (action === "download" && req.method === "GET") {
+    const platform = typeof req.query?.platform === "string" ? req.query.platform : "";
+    const resolved = await resolveDirectInstaller(platform, origin);
+    if (!resolved.ready) {
+      return res.status(404).json({ success: false, error: resolved.error, filename: resolved.filename });
+    }
+    if (resolved.downloadUrl && /^https?:\/\//i.test(resolved.downloadUrl)) {
+      res.setHeader("Cache-Control", "no-store");
+      return res.redirect(302, resolved.downloadUrl);
+    }
+    return res.status(404).json({ success: false, error: "Installer asset URL unavailable." });
   }
 
   return res.status(404).json({ success: false, error: `Unknown support route: ${action}` });

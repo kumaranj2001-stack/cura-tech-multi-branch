@@ -203,3 +203,11 @@ jobs:
           name: CuraTech Pharmacy ${{ github.event.inputs.release_tag || github.ref_name }}
           files: all-releases/*
           generate_release_notes: true
+
+      - name: Upload installers to Vercel Blob CDN (optional)
+        if: env.BLOB_READ_WRITE_TOKEN != ''
+        env:
+          BLOB_READ_WRITE_TOKEN: ${{ secrets.BLOB_READ_WRITE_TOKEN }}
+        run: |
+          npm install --no-save @vercel/blob
+          node -e "const fs=require('fs'),path=require('path'); const {put}=require('@vercel/blob'); (async()=>{ for (const f of fs.readdirSync('all-releases')) { const full=path.join('all-releases',f); if(fs.statSync(full).isFile()) { const res=await put('releases/'+f, fs.readFileSync(full), { access:'public', addRandomSuffix:false }); console.log('Uploaded:', res.url); } } })().catch(e=>{console.error(e); process.exit(1);});"

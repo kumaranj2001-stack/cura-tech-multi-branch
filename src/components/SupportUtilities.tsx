@@ -382,7 +382,7 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 const DEFAULT_VERCEL_URL = "https://cura-tech-multi-branch.vercel.app";
-const GITHUB_RELEASES_URL = "https://github.com/kumaranj2001-stack/cura-tech-multi-branch/releases";
+const INSTALLER_CDN_BASE = (import.meta.env.VITE_INSTALLER_BASE_URL || "").replace(/\/+$/, "");
 
 interface DesktopReleaseItem {
   id: string;
@@ -392,6 +392,7 @@ interface DesktopReleaseItem {
   filename?: string;
   downloadUrl?: string;
   ready?: boolean;
+  source?: string;
   description: string;
   actionType: "pwa" | "installer";
 }
@@ -531,6 +532,7 @@ export const SupportUtilities: React.FC = () => {
   const [installPrompt, setInstallPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [desktopReleases, setDesktopReleases] = useState<DesktopReleaseItem[]>([]);
   const [desktopLoading, setDesktopLoading] = useState(false);
+  const [binaryAlert, setBinaryAlert] = useState<string | null>(null);
   const [portalUrl, setPortalUrl] = useState<string>(() => {
     if (typeof window !== "undefined" && window.location.hostname.includes("vercel.app")) {
       return window.location.origin;
@@ -547,8 +549,12 @@ export const SupportUtilities: React.FC = () => {
     return () => window.removeEventListener("beforeinstallprompt", handler);
   }, []);
 
-  const buildFallbackNativeReleases = (appUrl: string, assets: { name?: string; size?: number; browser_download_url?: string }[] = [], relUrl = GITHUB_RELEASES_URL): DesktopReleaseItem[] => {
-    const findExt = (ext: string) => assets.find((a) => typeof a?.name === "string" && a.name.toLowerCase().endsWith(ext));
+  const buildFallbackNativeReleases = (
+    appUrl: string,
+    assets: { name?: string; size?: number; browser_download_url?: string }[] = []
+  ): DesktopReleaseItem[] => {
+    const findExt = (ext: string) =>
+      assets.find((a) => typeof a?.name === "string" && a.name.toLowerCase().endsWith(ext) && a.browser_download_url);
     const fmtSz = (bytes: number | undefined, fb: string) => (bytes && bytes > 0 ? `${(bytes / (1024 * 1024)).toFixed(1)} MB` : fb);
     const exe = findExt(".exe");
     const msi = findExt(".msi");
@@ -557,15 +563,28 @@ export const SupportUtilities: React.FC = () => {
     const rpm = findExt(".rpm");
     const apk = findExt(".apk");
 
+    const cdnOrAsset = (asset: { name?: string; browser_download_url?: string } | undefined, defaultName: string) => {
+      if (asset?.browser_download_url) return { url: asset.browser_download_url, ready: true, name: asset.name || defaultName };
+      if (INSTALLER_CDN_BASE) return { url: `${INSTALLER_CDN_BASE}/${encodeURIComponent(defaultName)}`, ready: true, name: defaultName };
+      return { url: "", ready: false, name: defaultName };
+    };
+
+    const rExe = cdnOrAsset(exe, "CuraTech-Pharmacy-Setup-1.0.0-x64.exe");
+    const rMsi = cdnOrAsset(msi, "CuraTech-Pharmacy-Setup-1.0.0-x64.msi");
+    const rDmg = cdnOrAsset(dmg, "CuraTech-Pharmacy-1.0.0-arm64.dmg");
+    const rDeb = cdnOrAsset(deb, "CuraTech-Pharmacy-1.0.0-amd64.deb");
+    const rRpm = cdnOrAsset(rpm, "CuraTech-Pharmacy-1.0.0-x86_64.rpm");
+    const rApk = cdnOrAsset(apk, "CuraTech-Pharmacy-v1.0.0.apk");
+
     return [
       {
         id: "windows-exe",
         platform: "Windows 10 / 11 — Setup (.exe)",
         badge: "Electron · Win64",
         size: fmtSz(exe?.size, "NSIS Installer"),
-        filename: exe?.name || "CuraTech-Pharmacy-Setup-1.0.0.exe",
-        downloadUrl: exe?.browser_download_url || relUrl,
-        ready: Boolean(exe?.browser_download_url),
+        filename: rExe.name,
+        downloadUrl: rExe.url,
+        ready: rExe.ready,
         description: "Standalone Electron desktop wrapper for your Vercel web portal with window isolation, taskbar icon, and system tray.",
         actionType: "installer",
       },
@@ -574,9 +593,9 @@ export const SupportUtilities: React.FC = () => {
         platform: "Windows 10 / 11 — Enterprise (.msi)",
         badge: "Electron · MSI",
         size: fmtSz(msi?.size, "MSI Package"),
-        filename: msi?.name || "CuraTech-Pharmacy-Setup-1.0.0.msi",
-        downloadUrl: msi?.browser_download_url || relUrl,
-        ready: Boolean(msi?.browser_download_url),
+        filename: rMsi.name,
+        downloadUrl: rMsi.url,
+        ready: rMsi.ready,
         description: "Per-machine Windows Installer package for silent multi-counter deployment.",
         actionType: "installer",
       },
@@ -584,10 +603,10 @@ export const SupportUtilities: React.FC = () => {
         id: "macos-dmg",
         platform: "macOS — Apple Silicon & Intel (.dmg)",
         badge: "Electron · macOS",
-        size: fmtSz(dmg?.size, "Universal DMG"),
-        filename: dmg?.name || "CuraTech-Pharmacy-1.0.0.dmg",
-        downloadUrl: dmg?.browser_download_url || relUrl,
-        ready: Boolean(dmg?.browser_download_url),
+        size: fmtSz(dmg?.size, "macOS DMG"),
+        filename: rDmg.name,
+        downloadUrl: rDmg.url,
+        ready: rDmg.ready,
         description: "Native macOS Electron application bundle with Dock badge and system tray integration.",
         actionType: "installer",
       },
@@ -596,9 +615,9 @@ export const SupportUtilities: React.FC = () => {
         platform: "Linux — Ubuntu / Debian (.deb)",
         badge: "Electron · DEB",
         size: fmtSz(deb?.size, "Debian Package"),
-        filename: deb?.name || "CuraTech-Pharmacy-1.0.0-amd64.deb",
-        downloadUrl: deb?.browser_download_url || relUrl,
-        ready: Boolean(deb?.browser_download_url),
+        filename: rDeb.name,
+        downloadUrl: rDeb.url,
+        ready: rDeb.ready,
         description: "Native Debian package for Ubuntu and Debian pharmacy workstations.",
         actionType: "installer",
       },
@@ -607,10 +626,10 @@ export const SupportUtilities: React.FC = () => {
         platform: "Linux — Fedora / RHEL (.rpm)",
         badge: "Electron · RPM",
         size: fmtSz(rpm?.size, "RPM Package"),
-        filename: rpm?.name || "CuraTech-Pharmacy-1.0.0-x86_64.rpm",
-        downloadUrl: rpm?.browser_download_url || relUrl,
-        ready: Boolean(rpm?.browser_download_url),
-        description: "Native RPM package automated via GitHub Actions CI for Fedora & RHEL workstations.",
+        filename: rRpm.name,
+        downloadUrl: rRpm.url,
+        ready: rRpm.ready,
+        description: "Native RPM package automated for Fedora, Rocky Linux & RHEL workstations.",
         actionType: "installer",
       },
       {
@@ -618,9 +637,9 @@ export const SupportUtilities: React.FC = () => {
         platform: "Android — Native App (.apk)",
         badge: "Capacitor · APK",
         size: fmtSz(apk?.size, "Android APK"),
-        filename: apk?.name || "CuraTech-Pharmacy-v1.0.0.apk",
-        downloadUrl: apk?.browser_download_url || relUrl,
-        ready: Boolean(apk?.browser_download_url),
+        filename: rApk.name,
+        downloadUrl: rApk.url,
+        ready: rApk.ready,
         description: "Native Android APK compiled via Capacitor sharing full Firebase cloud sync and billing workflows.",
         actionType: "installer",
       },
@@ -638,6 +657,7 @@ export const SupportUtilities: React.FC = () => {
   };
 
   const openDesktopPortal = async () => {
+    setBinaryAlert(null);
     setDesktopOpen(true);
     setDesktopLoading(true);
     const activeOrigin = window.location.hostname.includes("vercel.app") ? window.location.origin : DEFAULT_VERCEL_URL;
@@ -654,14 +674,14 @@ export const SupportUtilities: React.FC = () => {
         }
       }
     } catch {
-      // Try GitHub Releases API directly below
+      // Fallback cleanly below
     }
 
     try {
       const ghRes = await fetch("https://api.github.com/repos/kumaranj2001-stack/cura-tech-multi-branch/releases/latest");
       if (ghRes.ok) {
         const gh = await ghRes.json();
-        setDesktopReleases(buildFallbackNativeReleases(activeOrigin, gh.assets || [], gh.html_url || GITHUB_RELEASES_URL));
+        setDesktopReleases(buildFallbackNativeReleases(activeOrigin, gh.assets || []));
         setDesktopLoading(false);
         return;
       }
@@ -674,6 +694,7 @@ export const SupportUtilities: React.FC = () => {
   };
 
   const handleDesktopAction = async (item: DesktopReleaseItem) => {
+    setBinaryAlert(null);
     if (item.actionType === "pwa") {
       if (installPrompt) {
         await installPrompt.prompt();
@@ -688,9 +709,22 @@ export const SupportUtilities: React.FC = () => {
       return;
     }
 
-    const targetUrl = item.downloadUrl || GITHUB_RELEASES_URL;
-    window.open(targetUrl, "_blank", "noopener,noreferrer");
-    flashToast(item.ready ? `Downloading ${item.filename}` : `Opening GitHub Releases for ${item.platform}`, "ok");
+    if (!item.ready || !item.downloadUrl) {
+      const msg = `Pre-compiled package "${item.filename}" has not been published to the download host yet. Install immediately via "Web / iOS Safari / Chrome App" below, or publish the CI build artifacts / Vercel Blob URLs to activate 1-click download.`;
+      setBinaryAlert(msg);
+      flashToast(`${item.filename} not yet hosted on server`, "warn");
+      return;
+    }
+
+    // Trigger direct in-browser file download without navigating away to external repository pages
+    const a = document.createElement("a");
+    a.href = item.downloadUrl;
+    if (item.filename) a.download = item.filename;
+    a.rel = "noopener noreferrer";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    flashToast(`Downloading ${item.filename || item.platform}...`, "ok");
     log("DESKTOP_PORTAL_DOWNLOAD", item.filename || item.id);
   };
 
@@ -1151,6 +1185,12 @@ export const SupportUtilities: React.FC = () => {
             </div>
           </div>
 
+          {binaryAlert && (
+            <div className="rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/80 dark:bg-amber-950/30 p-3 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+              <b>Package Pending Publication:</b> {binaryAlert}
+            </div>
+          )}
+
           {desktopLoading ? (
             <div className="py-8 text-center text-sm text-slate-500">Checking native installer packages...</div>
           ) : (
@@ -1163,7 +1203,7 @@ export const SupportUtilities: React.FC = () => {
                   <div className="space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-semibold text-sm text-slate-800 dark:text-slate-100">{rel.platform}</span>
-                      <Badge tone={rel.actionType === "pwa" ? "green" : "blue"}>{rel.badge}</Badge>
+                      <Badge tone={rel.actionType === "pwa" ? "green" : rel.ready ? "blue" : "amber"}>{rel.badge}</Badge>
                       <span className="text-[11px] text-slate-400">{rel.size}</span>
                     </div>
                     <p className="text-xs text-slate-500 dark:text-slate-400">{rel.description}</p>
@@ -1179,9 +1219,7 @@ export const SupportUtilities: React.FC = () => {
                       ? installPrompt
                         ? "Install App"
                         : "Web / iOS Guide"
-                      : rel.ready
-                      ? "Download"
-                      : "CI Releases"}
+                      : "Download"}
                   </Button>
                 </div>
               ))}

@@ -855,6 +855,40 @@ function grnIntelligentParserPlugin(): Plugin {
           return;
         }
 
+        if (url.pathname === "/api/support/download" && req.method === "GET") {
+          const { resolveDirectInstaller } = await import("./server/supportHandler.mjs");
+          const fsMod = await import("node:fs");
+          const platform = url.searchParams.get("platform") || "";
+          const origin = url.searchParams.get("origin") || `http://${req.headers.host || "localhost:5173"}`;
+          const resolved = await resolveDirectInstaller(platform, origin);
+          if (!resolved.ready) {
+            res.statusCode = 404;
+            res.setHeader("Content-Type", "application/json");
+            res.end(JSON.stringify({ success: false, error: resolved.error, filename: resolved.filename }));
+            return;
+          }
+          if (resolved.localPath && fsMod.existsSync(resolved.localPath)) {
+            const stat = fsMod.statSync(resolved.localPath);
+            res.writeHead(200, {
+              "Content-Type": resolved.mime || "application/octet-stream",
+              "Content-Length": stat.size,
+              "Content-Disposition": `attachment; filename="${resolved.filename}"`,
+              "Cache-Control": "no-store",
+            });
+            fsMod.createReadStream(resolved.localPath).pipe(res);
+            return;
+          }
+          if (resolved.downloadUrl && /^https?:\/\//i.test(resolved.downloadUrl)) {
+            res.writeHead(302, { Location: resolved.downloadUrl, "Cache-Control": "no-store" });
+            res.end();
+            return;
+          }
+          res.statusCode = 404;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ success: false, error: "Installer binary unavailable." }));
+          return;
+        }
+
         if (url.pathname === "/api/support/desktop-launcher" && req.method === "GET") {
           const { buildDesktopLauncherFile } = await import("./server/supportHandler.mjs");
           const platform = url.searchParams.get("platform") || "windows";

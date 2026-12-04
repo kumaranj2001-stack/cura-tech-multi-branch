@@ -1,5 +1,6 @@
 import http from "node:http";
 import os from "node:os";
+import fs from "node:fs";
 import crypto from "node:crypto";
 import { parseInvoiceDocument } from "./intelligentParser.mjs";
 import { calculateBillingTotals } from "./billingCalculator.mjs";
@@ -15,6 +16,7 @@ import {
   SUPPORT_KNOWLEDGE_BASE,
   queryKnowledgeBase,
   getDesktopReleases,
+  resolveDirectInstaller,
   buildDesktopLauncherFile,
   computeGstFilingSummary,
 } from "./supportHandler.mjs";
@@ -1968,6 +1970,36 @@ const server = http.createServer(async (req, res) => {
     const origin = url.searchParams.get("origin") || `${reqProto}://${reqHost}`;
     const releases = await getDesktopReleases(origin);
     return sendJson(res, 200, { success: true, ...releases }, req);
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/support/download") {
+    const platform = url.searchParams.get("platform") || "";
+    const reqProto = req.headers["x-forwarded-proto"] || "http";
+    const reqHost = req.headers.host || `localhost:${PORT}`;
+    const origin = url.searchParams.get("origin") || `${reqProto}://${reqHost}`;
+    const resolved = await resolveDirectInstaller(platform, origin);
+    if (!resolved.ready) {
+      return sendJson(res, 404, { success: false, error: resolved.error, filename: resolved.filename }, req);
+    }
+    if (resolved.localPath && fs.existsSync(resolved.localPath)) {
+      const stat = fs.statSync(resolved.localPath);
+      setCorsHeaders(res, traceId, req);
+      res.writeHead(200, {
+        "Content-Type": resolved.mime || "application/octet-stream",
+        "Content-Length": stat.size,
+        "Content-Disposition": `attachment; filename="${resolved.filename}"`,
+        "Cache-Control": "no-store",
+      });
+      fs.createReadStream(resolved.localPath).pipe(res);
+      return;
+    }
+    if (resolved.downloadUrl && /^https?:\/\//i.test(resolved.downloadUrl)) {
+      setCorsHeaders(res, traceId, req);
+      res.writeHead(302, { Location: resolved.downloadUrl, "Cache-Control": "no-store" });
+      res.end();
+      return;
+    }
+    return sendJson(res, 404, { success: false, error: "Installer binary unavailable." }, req);
   }
 
   if (req.method === "GET" && url.pathname === "/api/support/desktop-launcher") {
